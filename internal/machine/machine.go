@@ -174,7 +174,7 @@ func (o *Orchestrator) controlLoop(ctx context.Context) {
 			return
 		default:
 		}
-		command, scan, err := o.client.ExchangeMachineControlContext(ctx, o.agentVersion, o.bootID, agentcli.RemoteAvailable(), agentcli.RemoteResult(key), scanner.Snapshot())
+		command, scan, err := o.client.ExchangeMachineControlCapabilities(ctx, o.agentVersion, o.bootID, agentcli.RemoteCapabilities(), agentcli.RemoteResult(key), scanner.Snapshot())
 		select {
 		case <-ctx.Done():
 			return

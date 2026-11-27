@@ -25,6 +25,21 @@ type MachineOperation struct {
 	ExpiresAt int64  `json:"expires_at,omitempty"`
 }
 
+type ManagementCapability struct {
+	Supported bool   `json:"supported"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+type ManagementCapabilities struct {
+	Version int                  `json:"version"`
+	Restart ManagementCapability `json:"restart"`
+	Upgrade ManagementCapability `json:"upgrade"`
+}
+
+func (c *Client) ExchangeMachineControlCapabilities(ctx context.Context, version, bootID string, capabilities ManagementCapabilities, operation *MachineOperation, scan *realityscan.Report) (*MachineOperation, *realityscan.Task, error) {
+	return c.exchangeMachineControl(ctx, version, bootID, capabilities.Restart.Supported && capabilities.Upgrade.Supported, operation, scan, true, capabilities)
+}
+
 // ExchangeMachineControl 独立于节点配置和负载采样，空服务器也能接受操作。
 func (c *Client) ExchangeMachineControl(version, bootID string, manageable bool, operation *MachineOperation) (*MachineOperation, error) {
 	command, _, err := c.exchangeMachineControl(context.Background(), version, bootID, manageable, operation, nil, false)
@@ -40,8 +55,11 @@ func (c *Client) ExchangeMachineControlContext(ctx context.Context, version, boo
 	return c.exchangeMachineControl(ctx, version, bootID, manageable, operation, scan, true)
 }
 
-func (c *Client) exchangeMachineControl(ctx context.Context, version, bootID string, manageable bool, operation *MachineOperation, scan *realityscan.Report, supported bool) (*MachineOperation, *realityscan.Task, error) {
+func (c *Client) exchangeMachineControl(ctx context.Context, version, bootID string, manageable bool, operation *MachineOperation, scan *realityscan.Report, supported bool, capabilities ...ManagementCapabilities) (*MachineOperation, *realityscan.Task, error) {
 	payload := map[string]interface{}{"version": version, "boot_id": bootID, "manageable": manageable, "tcp_congestion": monitor.TCPCongestion()}
+	if len(capabilities) > 0 {
+		payload["management"] = capabilities[0]
+	}
 	var nonce string
 	if c.machineID > 0 && c.nodeID == 0 && c.onBindingDeleted != nil {
 		nonce = binding.Challenge(c.baseURL)

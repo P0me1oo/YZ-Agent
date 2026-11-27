@@ -11,8 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,29 +35,8 @@ func remotePath(key string) string {
 }
 
 func RemoteAvailable() bool {
-	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
-		return false
-	}
-	manager, err := detectServiceManager()
-	if err != nil {
-		return false
-	}
-	name := "setsid"
-	if manager == serviceManagerSystemd {
-		name = "systemd-run"
-	}
-	if _, err := exec.LookPath(name); err != nil {
-		return false
-	}
-	// 已替换的旧二进制仍可请求重启，但只有服务管理器确认的节点进程有权限。
-	pid := strconv.Itoa(os.Getpid())
-	if manager == serviceManagerSystemd {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(ctx, "systemctl", "show", "--property=MainPID", "--value", systemdServiceName).Output()
-		return err == nil && strings.TrimSpace(string(out)) == pid
-	}
-	return openRCManagedProcess(serviceName)
+	capabilities := RemoteCapabilities()
+	return capabilities.Restart.Supported && capabilities.Upgrade.Supported
 }
 
 func readRemote(key string) (*remoteRecord, error) {
@@ -134,7 +111,13 @@ func RemoteResult(key string) *panel.MachineOperation {
 
 // StartRemote 在落盘后才启动独立执行器；重试、配置重载和进程重启不会重复执行同一任务。
 func StartRemote(key string, operation panel.MachineOperation) error {
-	return startRemote(key, operation, RemoteAvailable, launchRemote)
+	return startRemote(key, operation, func() bool {
+		capabilities := RemoteCapabilities()
+		if operation.Action == "restart" {
+			return capabilities.Restart.Supported
+		}
+		return capabilities.Upgrade.Supported
+	}, launchRemote)
 }
 
 func startRemote(key string, operation panel.MachineOperation, available func() bool, launch func(string, panel.MachineOperation) error) error {
