@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,9 +17,20 @@ func TestRelayEgressRequiresCompleteDualStackRoute(t *testing.T) {
 	for _, test := range []struct {
 		name                    string
 		failed, custom, private bool
+		confirmed, privateIPv6  bool
+		wantSources             []string
+		wantPrivateLookup       bool
 	}{
-		{name: "both families"}, {name: "IPv6 route failed", failed: true},
-		{name: "custom outbound", custom: true}, {name: "NAT source", private: true},
+		{name: "both families", wantSources: []string{"192.0.2.1", "2001:db8::1"}},
+		{name: "IPv6 route failed", failed: true},
+		{name: "custom outbound", custom: true, private: true, confirmed: true},
+		{name: "private IPv6", privateIPv6: true},
+		{name: "unconfirmed NAT source", private: true, wantPrivateLookup: true},
+		{
+			name: "confirmed NAT with IPv6", private: true, confirmed: true, wantPrivateLookup: true,
+			wantSources: []string{"198.51.100.2", "2001:db8::1"},
+		},
+		{name: "confirmed NAT with failed IPv6", private: true, confirmed: true, failed: true, wantPrivateLookup: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			node := &model.NodeSpec{RelayEgressTargets: []panel.RelayEgressTarget{
@@ -34,21 +46,37 @@ func TestRelayEgressRequiresCompleteDualStackRoute(t *testing.T) {
 				if addr.Is6() && test.failed {
 					return "", errors.New("no IPv6 route")
 				}
-				if test.private {
+				if addr.Is6() && test.privateIPv6 {
+					return "fd00::1", nil
+				}
+				if addr.Is4() && test.private {
 					return "10.0.0.1", nil
 				}
 				return addr.String(), nil
 			}
-			report := collectRelayEgress(context.Background(), node, lookup, route)
-			complete := !test.failed && !test.custom && !test.private
+			called := false
+			privateIPv4 := func(_ context.Context, destination, source netip.Addr) netip.Addr {
+				called = true
+				if destination.String() != "192.0.2.1" || source.String() != "10.0.0.1" {
+					t.Fatalf("unexpected fallback destination %s or source %s", destination, source)
+				}
+				if test.confirmed {
+					return netip.MustParseAddr("198.51.100.2")
+				}
+				return netip.Addr{}
+			}
+			report := collectRelayEgress(t.Context(), node, relayEgressChecks{
+				lookup: lookup, route: route, privateIPv4: privateIPv4,
+			})
+			complete := len(test.wantSources) > 0
 			if len(report.Children) != 1 || report.Children[0].Complete != complete {
 				t.Fatalf("%+v", report)
 			}
-			if complete && len(report.Children[0].Sources) != 2 {
-				t.Fatal("lost address family")
+			if got := report.Children[0].Sources; !slices.Equal(got, test.wantSources) {
+				t.Fatalf("sources = %v, want %v", got, test.wantSources)
 			}
-			if !complete && len(report.Children[0].Sources) != 0 {
-				t.Fatal("partial measurement published")
+			if called != test.wantPrivateLookup {
+				t.Fatalf("private IPv4 lookup called = %t, want %t", called, test.wantPrivateLookup)
 			}
 		})
 	}
