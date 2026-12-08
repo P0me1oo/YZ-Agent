@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,22 @@ import (
 type recoveryIssuer struct {
 	calls atomic.Int32
 	fail  bool
+}
+
+type recoveryStorage struct {
+	*certmagic.FileStorage
+	unlocked chan struct{}
+}
+
+func (s *recoveryStorage) Unlock(ctx context.Context, key string) error {
+	err := s.FileStorage.Unlock(ctx, key)
+	if err == nil {
+		select {
+		case s.unlocked <- struct{}{}:
+		default:
+		}
+	}
+	return err
 }
 
 func (i *recoveryIssuer) IssuerKey() string { return "local-recovery-test" }
@@ -96,13 +113,17 @@ func TestManageACMERecoversExpiredCacheBeforeLoading(t *testing.T) {
 	}{
 		{name: "first issuance", calls: 1},
 		{name: "valid cache", seed: true},
-		{name: "valid expiring cache with unavailable issuer", seed: true, nearExpiry: true, fail: true},
+		{name: "valid expiring cache with unavailable issuer", seed: true, nearExpiry: true, fail: true, calls: 1},
 		{name: "expired cache", seed: true, expired: true, calls: 1},
 		{name: "renewal failure then recovery", seed: true, expired: true, fail: true, calls: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			const domain = "recovery.example.test"
-			storage := &certmagic.FileStorage{Path: t.TempDir()}
+			// CertMagic deduplicates renewal jobs by domain across caches.
+			domain := strings.ToLower(rand.Text()) + ".example.test"
+			storage := &recoveryStorage{FileStorage: &certmagic.FileStorage{Path: t.TempDir()}}
+			if test.nearExpiry {
+				storage.unlocked = make(chan struct{}, 1)
+			}
 			issuer := &recoveryIssuer{fail: test.fail}
 			if test.seed {
 				validFor := 90 * 24 * time.Hour
@@ -123,14 +144,43 @@ func TestManageACMERecoversExpiredCacheBeforeLoading(t *testing.T) {
 				})
 				defer cache.Stop()
 				defer cancel()
+				cached := make(chan struct{}, 1)
 				magic = certmagic.New(cache, certmagic.Config{
 					Storage: storage, Issuers: []certmagic.Issuer{issuer}, DisableARI: true,
 					OCSP: certmagic.OCSPConfig{DisableStapling: true},
+					OnEvent: func(_ context.Context, event string, _ map[string]any) error {
+						switch event {
+						case "cached_managed_cert":
+							select {
+							case cached <- struct{}{}:
+							default:
+							}
+						case "cert_failed":
+							if test.nearExpiry {
+								cancel()
+							}
+						}
+						return nil
+					},
 				})
-				return manager.manageACME(ctx, magic, domain)
+				if err := manager.manageACME(ctx, magic, domain); err != nil {
+					return err
+				}
+				if test.seed && !test.expired {
+					done := cached
+					if test.nearExpiry {
+						done = storage.unlocked
+					}
+					select {
+					case <-done:
+					case <-time.After(10 * time.Second):
+						return errors.New("background certificate management did not finish before storage cleanup")
+					}
+				}
+				return nil
 			}
 			err := start()
-			if !test.nearExpiry && issuer.calls.Load() != test.calls {
+			if issuer.calls.Load() != test.calls {
 				t.Fatalf("issuance count = %d, want %d", issuer.calls.Load(), test.calls)
 			}
 			if test.fail && test.expired {
