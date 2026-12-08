@@ -116,7 +116,7 @@ func Prepare(nc *model.NodeSpec, kind string, cfg M) (_ *Runtime, err error) {
 			if err := checkAddresses(child.WireGuard, true); err != nil {
 				return nil, err
 			}
-			t, err := newTunnel(child.WireGuard, net.JoinHostPort(child.Address, strconv.Itoa(child.Port)), 0)
+			t, err := newTunnel(child.WireGuard, net.JoinHostPort(child.ConnectAddress(), strconv.Itoa(child.Port)), 0)
 			if err != nil {
 				return nil, err
 			}

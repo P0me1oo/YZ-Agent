@@ -33,7 +33,7 @@ func TestAccessLogWireGuardRelay(t *testing.T) {
 				relayStartCore(t, landingKind, landing, nil, kernel.TLSCert{}, relayMarkerEcho(t, "wg"), landingLog)
 				entry := runtimeNode(t, "vless")
 				entry.Relay = &model.RelayConfig{Mode: "entry", RouteID: 11, Children: []model.RelayChild{
-					{NodeID: 7, RouteID: 12, Tag: "relay-7", Protocol: "wireguard", Address: "127.0.0.1", Port: landing.ServerPort, WireGuard: sender},
+					{NodeID: 7, RouteID: 12, Tag: "relay-7", Protocol: "wireguard", Address: "landing.invalid", ResolvedAddress: "127.0.0.1", Port: landing.ServerPort, WireGuard: sender},
 				}}
 				user := runtimeUser(t, 950)
 				core := relayStartCore(t, entryKind, entry, []model.UserSpec{user}, kernel.TLSCert{}, relayMarkerEcho(t, "direct"), r)
