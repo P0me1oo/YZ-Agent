@@ -13,6 +13,7 @@ import (
 	"github.com/P0me1oo/YZ-Agent/internal/devicegate"
 	"github.com/P0me1oo/YZ-Agent/internal/deviceip"
 	"github.com/P0me1oo/YZ-Agent/internal/model"
+	"github.com/P0me1oo/YZ-Agent/internal/probeauth"
 	"golang.org/x/time/rate"
 )
 
@@ -35,6 +36,7 @@ type userState struct {
 }
 
 type State struct {
+	probe       probeauth.Gate
 	accessLog   *accesslog.Recorder
 	mu          sync.Mutex
 	users       map[int]*userState
@@ -64,7 +66,7 @@ func validateUsers(users []model.UserSpec, serverAddresses []string) error {
 		addresses[netip.MustParsePrefix(v).Addr().String()] = true
 	}
 	for _, u := range users {
-		if u.ID <= 0 || u.UUID == "" || ids[u.ID] || u.WireGuard == nil {
+		if (u.ID <= 0 && u.ID != probeauth.UserID) || u.UUID == "" || ids[u.ID] || u.WireGuard == nil {
 			return fmt.Errorf("WireGuard 用户身份缺失或重复")
 		}
 		ids[u.ID] = true
@@ -152,6 +154,13 @@ func (s *State) admitLocked(key string, source netip.Addr, payload bool, now tim
 		return false
 	}
 	raw := source.Unmap().String()
+	if u.spec.ID == probeauth.UserID {
+		if !s.probe.AllowsSource(raw) {
+			return false
+		}
+		u.latest = source.Unmap()
+		return true
+	}
 	s.pruneSourcesLocked(u, now)
 	if s.deviceGate.Enabled() && s.filter.CountKey(raw) != "" {
 		return s.admitManagedSourceLocked(u, raw, payload, now)
@@ -193,6 +202,9 @@ func (s *State) transfer(id, direction, size int, expected *userState) bool {
 	u := s.users[id]
 	if !validAt(u, time.Now()) || (expected != nil && expected != u) || u.ctx.Err() != nil {
 		return false
+	}
+	if id == probeauth.UserID {
+		return s.probe.AllowsSource(u.latest.String())
 	}
 	s.addTrafficLocked(id, direction, size)
 	return true
@@ -354,11 +366,17 @@ func (s *State) snapshot() (map[int][2]int64, map[int]map[string]bool, int) {
 	traffic := make(map[int][2]int64, len(s.totals))
 	alive := make(map[int]map[string]bool)
 	for id, v := range s.totals {
+		if id <= 0 {
+			continue
+		}
 		traffic[id] = v
 	}
 	count := 0
 	now := time.Now()
 	for id, u := range s.users {
+		if id <= 0 {
+			continue
+		}
 		count += len(u.connections)
 		if !validAt(u, now) {
 			continue

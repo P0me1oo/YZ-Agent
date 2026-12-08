@@ -8,6 +8,7 @@ import (
 
 	"github.com/P0me1oo/YZ-Agent/internal/kernel"
 	"github.com/P0me1oo/YZ-Agent/internal/model"
+	"github.com/P0me1oo/YZ-Agent/internal/probeauth"
 	"github.com/gofrs/uuid/v5"
 	"github.com/sagernet/sing-box/adapter"
 )
@@ -372,8 +373,13 @@ func (t *ConnTracker) setNodeUsers(nc *model.NodeSpec, users []model.UserSpec) {
 }
 
 func (t *ConnTracker) replaceNodeUsers(nc *model.NodeSpec, users []model.UserSpec) {
+	users = model.WithHealthProbeUsers(nc, users)
+	probeNames := make(map[string]bool)
 	identities := make(map[string]relayIdentity)
 	userMap := buildUserMap(users)
+	if nc.Protocol == "naive" && nc.NaiveUsername != "uuid" && nc.HealthProbeIdentity() != nil {
+		userMap["-1"] = probeauth.UserID
+	}
 	loadKeys := make(map[string]int)
 	nodes := make(map[string]int)
 	if nc.IsRelayLanding() {
@@ -397,12 +403,21 @@ func (t *ConnTracker) replaceNodeUsers(nc *model.NodeSpec, users []model.UserSpe
 		}
 	}
 	t.usersMu.Lock()
+	for name, id := range userMap {
+		if id == probeauth.UserID {
+			probeNames[name] = true
+		}
+	}
+	t.probeNames = probeNames
 	t.relayLoadKeys = loadKeys
 	t.uuidMap, t.identities, t.relayNodes = userMap, identities, nodes
 	t.relayEntry = nc.IsRelayEntry()
 	t.relayAccounting = nc.IsRelayEntry() && nc.Relay.Accounting == "routes"
 	t.anonymous = nc.IsDirectWireGuard() || nc.IsRelayLanding()
 	for _, uid := range userMap {
+		if uid <= 0 {
+			continue
+		}
 		if t.users[uid] == nil {
 			t.users[uid] = &userStats{userTraffic: t.traffic.user(uid), ips: make(map[string]int)}
 		}

@@ -197,6 +197,18 @@ func (s *Service) updateHealth(ctx context.Context) {
 					result.Status = "failed"
 				}
 				result.Steps = append(result.Steps, step)
+				if err == nil && c.Identity != nil && !landing {
+					var finish func()
+					finish, err = s.beginHealthProbe(job, addresses, c.ForwardingSource)
+					if err == nil {
+						defer finish()
+					} else {
+						result.Status = "failed"
+						result.Steps = append(result.Steps, healthcheck.Step{
+							Name: "protocol", Status: "failed", Error: "独立探测身份未就绪",
+						})
+					}
+				}
 				if err == nil {
 					result.Routes = healthcheck.CheckRoutes(job, routes, func(ctx context.Context, tag string) (int64, error) {
 						if raw := clients[tag]; len(raw) > 0 {

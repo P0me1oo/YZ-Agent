@@ -302,7 +302,8 @@ func (s *SingBox) ReloadContext(ctx context.Context, nodeConfig *model.NodeSpec,
 		return err
 	}
 	// 原生绑定与旧式单地址绑定可能生成相同字段，但连接时的地址族约束不同。
-	if !onlyRouteRulesChanged(previous, cfgMap) || !reflect.DeepEqual(s.nodeConfig.CustomOutbounds, nodeConfig.CustomOutbounds) ||
+	if !reflect.DeepEqual(s.nodeConfig.HealthProbeIdentity(), nodeConfig.HealthProbeIdentity()) ||
+		!onlyRouteRulesChanged(previous, cfgMap) || !reflect.DeepEqual(s.nodeConfig.CustomOutbounds, nodeConfig.CustomOutbounds) ||
 		!reflect.DeepEqual(s.proxyProtocol, nodeConfig.ProxyProtocolSetting()) ||
 		!reflect.DeepEqual(s.proxyPrefixes, kernel.ProxyProtocolPrefixesForNode(nodeConfig)) {
 		return s.startLocked(ctx, nodeConfig, users, tls)
@@ -366,6 +367,9 @@ func (s *SingBox) stop() {
 }
 
 func (s *SingBox) stopImmediately(immediate bool) {
+	if s.connTracker != nil {
+		s.connTracker.probe.Reset()
+	}
 	if s.box == nil {
 		return
 	}

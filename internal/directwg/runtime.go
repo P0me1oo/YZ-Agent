@@ -14,6 +14,7 @@ import (
 
 	"github.com/P0me1oo/YZ-Agent/internal/accesslog"
 	"github.com/P0me1oo/YZ-Agent/internal/model"
+	"github.com/P0me1oo/YZ-Agent/internal/probeauth"
 	wg "github.com/sagernet/sing-box/transport/wireguard"
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/logger"
@@ -154,6 +155,7 @@ func (r *Runtime) updateUsersLocked(users []model.UserSpec) error {
 
 func (r *Runtime) Close() {
 	r.cancel()
+	r.state.probe.Reset()
 	r.state.replaceUsers(nil)
 	r.mu.Lock()
 	r.dev.Close()
@@ -210,6 +212,22 @@ func (r *Runtime) NewDNSPacket([]byte, M.Socksaddr, M.Socksaddr, N.PacketWriter)
 
 func (r *Runtime) NewConnectionEx(_ context.Context, c net.Conn, source, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	id, public := r.state.userForAddress(source.Addr)
+	if id == probeauth.UserID {
+		probe, err := r.state.probe.TrackConn("tcp", public.String(), destination.String(), c)
+		if err != nil {
+			if onClose != nil {
+				onClose(err)
+			}
+			return
+		}
+		r.router.WireGuardTCP(r.ctx, probe, M.Socksaddr{Addr: public, Port: source.Port}, destination, func(err error) {
+			_ = probe.Close()
+			if onClose != nil {
+				onClose(err)
+			}
+		})
+		return
+	}
 	owner, release, ok := r.state.track(id, c, public)
 	if !ok {
 		c.Close()
@@ -236,6 +254,13 @@ func (r *Runtime) NewConnectionEx(_ context.Context, c net.Conn, source, destina
 }
 func (r *Runtime) NewPacketConnectionEx(_ context.Context, c N.PacketConn, source, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	id, public := r.state.userForAddress(source.Addr)
+	if id == probeauth.UserID {
+		_ = c.Close()
+		if onClose != nil {
+			onClose(probeauth.ErrDenied)
+		}
+		return
+	}
 	owner, release, ok := r.state.track(id, c, public)
 	if !ok {
 		c.Close()

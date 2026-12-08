@@ -11,6 +11,7 @@ import (
 	"github.com/P0me1oo/YZ-Agent/internal/deviceip"
 	"github.com/P0me1oo/YZ-Agent/internal/kernel"
 	"github.com/P0me1oo/YZ-Agent/internal/model"
+	"github.com/P0me1oo/YZ-Agent/internal/probeauth"
 	"golang.org/x/time/rate"
 )
 
@@ -22,6 +23,7 @@ type Managed struct {
 	runtime *Runtime
 	direct  bool
 	users   []model.UserSpec
+	node    *model.NodeSpec
 }
 
 func Wrap(base kernel.Kernel) kernel.Kernel {
@@ -85,7 +87,7 @@ func (m *Managed) Start(n *model.NodeSpec, users []model.UserSpec, tls kernel.TL
 		if err := model.ValidateDirectWireGuard(n); err != nil {
 			return err
 		}
-		if err := validateUsers(users, n.WireGuard.Address); err != nil {
+		if err := validateUsers(model.WithHealthProbeUsers(n, users), n.WireGuard.Address); err != nil {
 			return err
 		}
 	}
@@ -94,6 +96,7 @@ func (m *Managed) Start(n *model.NodeSpec, users []model.UserSpec, tls kernel.TL
 		m.runtime = nil
 	}
 	m.direct = n.IsDirectWireGuard()
+	m.node = n
 	if !m.direct {
 		return m.Kernel.Start(n, users, tls)
 	}
@@ -104,7 +107,7 @@ func (m *Managed) Start(n *model.NodeSpec, users []model.UserSpec, tls kernel.TL
 	if err := m.Kernel.Start(n, nil, tls); err != nil {
 		return err
 	}
-	runtime, err := start(n, users, m.state, router)
+	runtime, err := start(n, model.WithHealthProbeUsers(n, users), m.state, router)
 	if err != nil {
 		m.Kernel.Stop()
 		return err
@@ -169,7 +172,7 @@ func (m *Managed) updateLocked(users []model.UserSpec) (int, int, error) {
 		return 0, 0, fmt.Errorf("WireGuard 未运行")
 	}
 	add, remove := kernel.UserDiff(m.users, users)
-	if err := m.runtime.updateUsers(users); err != nil {
+	if err := m.runtime.updateUsers(model.WithHealthProbeUsers(m.node, users)); err != nil {
 		return 0, 0, err
 	}
 	m.users = cloneUsers(users)
@@ -341,6 +344,9 @@ func (m *Managed) GetConnectionSnapshot(ctx context.Context) (map[int]int, map[i
 	defer m.state.mu.Unlock()
 	counts := make(map[int]int)
 	for id, u := range m.state.users {
+		if id <= 0 {
+			continue
+		}
 		counts[id] = len(u.connections)
 	}
 	return counts, nil, nil
@@ -367,6 +373,27 @@ func (m *Managed) ProbeDial(ctx context.Context, tag, network, address string) (
 	return nil, fmt.Errorf("核心不支持链路检查")
 }
 
+func (m *Managed) BeginHealthProbe(
+	ctx context.Context, destinations, sources []string,
+) (func(), error) {
+	m.mu.Lock()
+	direct, runtime, node := m.direct, m.runtime, m.node
+	if direct {
+		defer m.mu.Unlock()
+		if runtime == nil || runtime.ctx.Err() != nil || node.HealthProbeIdentity() == nil {
+			return nil, probeauth.ErrDenied
+		}
+		return m.state.probe.Begin(ctx, destinations, sources)
+	}
+	m.mu.Unlock()
+	if probe, ok := m.Kernel.(interface {
+		BeginHealthProbe(context.Context, []string, []string) (func(), error)
+	}); ok {
+		return probe.BeginHealthProbe(ctx, destinations, sources)
+	}
+	return nil, probeauth.ErrDenied
+}
+
 // 来源跟随每条转发连接，不用最近一次握手地址代替已有连接的来源。
 func (m *Managed) GetIPConnectionSnapshot(ctx context.Context) (map[int]map[string]int, error) {
 	m.mu.Lock()
@@ -382,6 +409,9 @@ func (m *Managed) GetIPConnectionSnapshot(ctx context.Context) (map[int]map[stri
 	defer m.state.mu.Unlock()
 	counts := make(map[int]map[string]int)
 	for id, user := range m.state.users {
+		if id <= 0 {
+			continue
+		}
 		for conn := range user.connections {
 			if ip := deviceip.PublicAddress(user.connectionIPs[conn]); ip != "" {
 				if counts[id] == nil {

@@ -25,6 +25,9 @@ func (x *Xray) tryHotRoutesLocked(ctx context.Context, next *model.NodeSpec, use
 	if previous == nil || instance == nil || !tlsEqual(oldTLS, tls) || !reflect.DeepEqual(oldUsers, users) {
 		return false, nil
 	}
+	if !reflect.DeepEqual(previous.HealthProbeIdentity(), next.HealthProbeIdentity()) {
+		return false, nil
+	}
 	if !reflect.DeepEqual(kernel.ProxyProtocolPrefixesForNode(previous), kernel.ProxyProtocolPrefixesForNode(next)) {
 		return false, nil
 	}

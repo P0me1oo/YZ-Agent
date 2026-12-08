@@ -24,6 +24,9 @@ type retiredXray struct {
 
 // 调用方持有 x.mu；旧实例一直参与采样，直到连接排空并完成最终结算。
 func (x *Xray) retireCurrentLocked() *retiredXray {
+	if x.limitDispatcher != nil {
+		x.limitDispatcher.probe.Reset()
+	}
 	if x.instance == nil {
 		return nil
 	}

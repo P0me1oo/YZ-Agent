@@ -28,6 +28,9 @@ func (m *usageManaged) ReadUserUsage(ctx context.Context, ids []int) kernel.Usag
 		sample.Traffic.Users = make(map[int][2]int64, len(m.state.totals))
 	}
 	for id, wg := range m.state.totals {
+		if id <= 0 {
+			continue
+		}
 		base := sample.Traffic.Users[id]
 		sample.Traffic.Users[id] = [2]int64{base[0] + wg[0], base[1] + wg[1]}
 	}
@@ -38,6 +41,9 @@ func (m *usageManaged) ReadUserUsage(ctx context.Context, ids []int) kernel.Usag
 	result.Traffic = sample.Traffic
 	now := time.Now()
 	for id, user := range m.state.users {
+		if id <= 0 {
+			continue
+		}
 		n := len(user.connections)
 		result.Connections += n
 		row := result.Users[id]

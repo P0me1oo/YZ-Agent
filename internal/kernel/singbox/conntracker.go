@@ -23,6 +23,7 @@ import (
 	"github.com/P0me1oo/YZ-Agent/internal/kernel"
 	"github.com/P0me1oo/YZ-Agent/internal/model"
 	"github.com/P0me1oo/YZ-Agent/internal/nlog"
+	"github.com/P0me1oo/YZ-Agent/internal/probeauth"
 )
 
 // ipPool caches ipSnapshot maps to reduce allocations.
@@ -141,6 +142,8 @@ func (u *userStats) aliveIPList() map[string]bool {
 //   - Close callback to decrement IP refcounts
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
+	probe           probeauth.Gate
+	probeNames      map[string]bool
 	accessLog       *accesslog.Recorder
 	blockLog        *accesslog.Recorder
 	relayAccess     kernel.RelayAccess
@@ -295,6 +298,23 @@ func (t *ConnTracker) RoutedConnection(
 	if internal, _ := ctx.Value(healthProbeContextKey{}).(bool); internal {
 		return conn
 	}
+	if t.isHealthProbe(metadata.User) {
+		if !t.relayAccess.Allows(metadata.User) {
+			_ = conn.Close()
+			return conn
+		}
+		// Routing may redirect the socket after the client selected its target.
+		// Authorization remains tied to the original requested endpoint.
+		destination := metadata.Destination
+		if metadata.RouteOriginalDestination.IsValid() {
+			destination = metadata.RouteOriginalDestination
+		}
+		wrapped, err := t.probe.TrackConn("tcp", metadata.Source.Addr.Unmap().String(), destination.String(), prepareHealthProbeConn(conn))
+		if err != nil {
+			return conn
+		}
+		return wrapped
+	}
 	uuid, uid, us, relay, allowed := t.resolveUser(metadata.User, outbound)
 	if !allowed {
 		_ = conn.Close()
@@ -383,6 +403,10 @@ func (t *ConnTracker) RoutedPacketConnection(
 	metadata adapter.InboundContext,
 	_ adapter.Rule, outbound adapter.Outbound,
 ) N.PacketConn {
+	if t.isHealthProbe(metadata.User) {
+		_ = conn.Close()
+		return conn
+	}
 	uuid, uid, us, relay, allowed := t.resolveUser(metadata.User, outbound)
 	if !allowed {
 		_ = conn.Close()

@@ -27,6 +27,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 }
 
 func buildConfigWithGuards(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) (M, map[string]bool) {
+	users = model.WithHealthProbeUsers(nc, users)
 	level, _ := config.ResolveKernelLogLevel(kcfg.LogLevel, nc.KernelLogLevel)
 	var outbounds []M
 	tags := make(map[string]bool)

@@ -1376,13 +1376,13 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 	}
 
 	roleChanged := s.meterRole != "" && s.meterRole != meterRole(s.lastConfig)
-	if (!s.kernel.IsRunning() || roleChanged) && (len(s.lastUsers) > 0 || isLanding) {
+	if (!s.kernel.IsRunning() || roleChanged) && (len(s.lastUsers) > 0 || isLanding || independentProbe(s.lastConfig)) {
 		return s.startKernel(ctx, s.lastConfig, s.lastUsers)
 	}
 	if !s.prepareRuntime(ctx, s.lastConfig, s.lastUsers) {
 		return false
 	}
-	if len(s.lastUsers) == 0 && !isLanding {
+	if len(s.lastUsers) == 0 && !isLanding && !independentProbe(s.lastConfig) {
 		s.stopKernel()
 		s.runtimeApplied(nil, nil, s.tlsCert())
 		s.meterSwitchPending = false
@@ -1435,7 +1435,7 @@ func (s *Service) trackAndEnforce(ctx context.Context) bool {
 		s.applyFirewall(ctx, s.lastConfig, s.lastUsers)
 	}
 	// 删除最后一个用户时，普通节点正常停止；中转落地仍应持续运行。
-	if s.appliedState.Config != nil && (len(s.lastUsers) > 0 || s.lastConfig.IsRelayLanding() || s.lastConfig.Protocol == "balancer") && !s.kernel.IsRunning() {
+	if s.appliedState.Config != nil && (len(s.lastUsers) > 0 || s.lastConfig.IsRelayLanding() || s.lastConfig.Protocol == "balancer" || independentProbe(s.lastConfig)) && !s.kernel.IsRunning() {
 		s.failRuntime("内核意外停止", s.lastConfig, s.lastUsers, fmt.Errorf("内核已不在运行"))
 	}
 	connCount, userCount, err := s.collectTraffic(ctx)

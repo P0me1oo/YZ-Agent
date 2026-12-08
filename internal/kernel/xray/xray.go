@@ -270,6 +270,9 @@ func (x *Xray) startLockedContext(prepareCtx context.Context, nodeConfig *model.
 		_ = inst.Close()
 		return fmt.Errorf("接入 Xray WG 隧道失败: %w", err)
 	}
+	if ld != nil && nodeConfig.HealthProbeIdentity() != nil {
+		ld.probeUUID = nodeConfig.HealthProbeIdentity().UUID
+	}
 	setDispatcherLimits(ld, users)
 	if ld != nil {
 		ld.SetRelayRoutes(relayRouteNodes(nodeConfig))
@@ -672,7 +675,7 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 
 	// A landing node has no panel users at all; its internal transit inbound must
 	// keep listening even when the user set drains to empty.
-	if len(kept) == 0 && !x.nodeConfig.IsRelayLanding() {
+	if len(kept) == 0 && !x.nodeConfig.IsRelayLanding() && x.nodeConfig.HealthProbeIdentity() == nil {
 		x.mu.Unlock()
 		x.stopLocked(false)
 		return removed, nil

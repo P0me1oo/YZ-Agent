@@ -35,6 +35,7 @@ func relayAccessKey(ctx context.Context) string {
 
 // 使用认证会话保留的线路编号校验，拒绝旧配置及旧 QUIC 会话发起的新请求。
 func (d *LimitDispatcher) SetRelayAccess(node *model.NodeSpec, users []model.UserSpec) {
+	users = model.WithHealthProbeUsers(node, users)
 	var allowed map[string]bool
 	if node.IsRelayEntry() {
 		allowed = make(map[string]bool)

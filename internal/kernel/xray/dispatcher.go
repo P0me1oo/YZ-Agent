@@ -24,6 +24,7 @@ import (
 	"github.com/P0me1oo/YZ-Agent/internal/kernel"
 	"github.com/P0me1oo/YZ-Agent/internal/model"
 	"github.com/P0me1oo/YZ-Agent/internal/nlog"
+	"github.com/P0me1oo/YZ-Agent/internal/probeauth"
 )
 
 // Access xray's internal config creator registry so we can replace the
@@ -80,6 +81,8 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 // intact, so the dispatcher is limited to gate-keeping and safe connection
 // lifecycle bookkeeping.
 type LimitDispatcher struct {
+	probe     probeauth.Gate
+	probeUUID string
 	accessLog *accesslog.Recorder
 	blockLog  *accesslog.Recorder
 	// 核心创建时的上下文供 WG 入站复用，保留实例级调度与带宽管理。
@@ -207,6 +210,9 @@ func (ic *ipCounter) connectionCount() int {
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
 
 func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+	if d.isHealthProbe(ctx) {
+		return d.dispatchHealthProbe(ctx, dest)
+	}
 	email, sourceIP, uid, isTCP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return nil, err
@@ -247,6 +253,9 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 }
 
 func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	if d.isHealthProbe(ctx) {
+		return d.dispatchHealthProbeLink(ctx, dest, link)
+	}
 	email, sourceIP, uid, isTCP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return err
@@ -555,6 +564,7 @@ func (d *LimitDispatcher) Start() error {
 }
 
 func (d *LimitDispatcher) Close() error {
+	d.probe.Reset()
 	if c, ok := d.inner.(interface{ Close() error }); ok {
 		return c.Close()
 	}
