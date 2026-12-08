@@ -6,7 +6,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X m
 BUILD_FLAGS := -mod=readonly -trimpath -buildvcs=true
 BUILD_TAGS := with_quic with_utls with_wireguard with_gvisor with_acme with_clash_api
 
-.PHONY: build clean test docker install build-linux build-linux-arm64 build-all
+.PHONY: build clean test test-scripts test-deps bump verify-release docker install build-linux build-linux-arm64 build-all
 
 # Build for current platform
 build:
@@ -27,8 +27,7 @@ build-linux-arm64:
 # Build all platforms
 build-all: build-linux build-linux-arm64
 
-# Run tests
-test:
+test-scripts:
 	bash tests/install_output_test.sh
 	python3 tests/install_http_confirmation_test.py
 	bash tests/install_dependencies_test.sh
@@ -40,11 +39,21 @@ test:
 	bash tests/install_privacy_test.sh
 	bash tests/install_paths_test.sh
 	bash tests/install_name_migration_test.sh
+
+test-deps:
+	go test -mod=readonly -v -race -count=1 github.com/anytls/sing-anytls/session github.com/sagernet/sing-shadowsocks/shadowaead_2022
+	go test -mod=readonly -v -race -count=1 -tags "$(BUILD_TAGS)" github.com/sagernet/sing-vmess/vless github.com/xtls/xray-core/proxy/shadowsocks_2022 github.com/xtls/xray-core/transport/internet/hysteria github.com/sagernet/sing-box/common/listener github.com/sagernet/sing-box/transport/v2raygrpclite github.com/sagernet/sing-box/third_party/sing-shadowsocks/shadowaead_2022
+
+# Run tests
+test: test-scripts
 	go test -mod=readonly -v -race -count=1 -timeout 20m $(if $(TEST_EXEC),-exec "$(TEST_EXEC)") -tags "$(BUILD_TAGS)" ./...
-	go test -mod=readonly -v -race -count=1 github.com/anytls/sing-anytls/session
-	go test -mod=readonly -v -race -count=1 -tags "$(BUILD_TAGS)" github.com/sagernet/sing-vmess/vless
-	go test -mod=readonly -v -race -count=1 github.com/sagernet/sing-shadowsocks/shadowaead_2022
-	go test -mod=readonly -v -race -count=1 -tags "$(BUILD_TAGS)" github.com/xtls/xray-core/proxy/shadowsocks_2022 github.com/xtls/xray-core/transport/internet/hysteria github.com/sagernet/sing-box/common/listener github.com/sagernet/sing-box/transport/v2raygrpclite github.com/sagernet/sing-box/third_party/sing-shadowsocks/shadowaead_2022
+	$(MAKE) test-deps
+
+bump:
+	bash scripts/release.sh bump "$(VERSION)"
+
+verify-release:
+	bash scripts/release.sh verify "$(VERSION)"
 
 # Clean build artifacts
 clean:

@@ -4,13 +4,18 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "可选：要发布的固定正式 Git Tag，例如 v1.13.1；留空仅验证所选 ref"
+        description: "可选：要发布的固定正式 Git Tag，例如 v2.59.2；留空仅验证所选 ref"
         required: false
         type: string
       reuse_run_id:
-        description: "可选：同一固定源码已有成功检查的工作流编号；只复用明确成功的检查"
+        description: "可选：指定复用的成功工作流编号；留空则自动查找同一提交已通过的检查"
         required: false
         type: string
+      force_checks:
+        description: "忽略同一提交已有成功记录，强制重跑全部检查"
+        required: false
+        type: boolean
+        default: false
       publish_docker:
         description: "单独获得镜像发布授权后开启；须填写正式 Tag，将更新版本镜像和 latest"
         required: false
@@ -19,14 +24,15 @@ on:
   push:
     branches: [main, master, dev]
     tags: ["v*"]
-    paths-ignore:
-      - '**/*.md'
-      - 'LICENSE*'
   pull_request:
     branches: [main, master]
     paths-ignore:
       - '**/*.md'
       - 'LICENSE*'
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -36,11 +42,15 @@ permissions:
   actions: read
 
 jobs:
-  test:
-    name: Test
-    runs-on: ubuntu-latest
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
     outputs:
       source_sha: ${{ steps.source.outputs.source_sha }}
+      release_tag: ${{ steps.source.outputs.release_tag }}
+      build_version: ${{ steps.source.outputs.build_version }}
+      doc_only: ${{ steps.source.outputs.doc_only }}
+      reused_jobs: ${{ steps.reuse.outputs.jobs || '[]' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,11 +58,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify fixed release source
+      - name: Verify fixed release source and change scope
         id: source
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+          FORCE_CHECKS: ${{ inputs.force_checks && 'true' || 'false' }}
+          BEFORE_SHA: ${{ github.event.before || '' }}
         run: |
           set -euo pipefail
           source_sha=$(git rev-parse HEAD)
@@ -66,130 +78,248 @@ jobs:
               echo "checked out commit does not match ${RELEASE_TAG}" >&2
               exit 1
             fi
+            grep -Fq "VERSION ?= ${RELEASE_TAG}" Makefile
+            grep -Fq "version       = \"${RELEASE_TAG}\"" cmd/yz-agent/main.go
+            grep -Fq "version   = \"${RELEASE_TAG}\"" cmd/xbctl/main.go
           fi
-          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
 
-      - name: Verify reusable full test result
+          doc_only=false
+          if [[ -z "$RELEASE_TAG" && "$GITHUB_EVENT_NAME" == "push" && "$FORCE_CHECKS" != "true" && -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            mapfile -t changed < <(git diff --name-only "$BEFORE_SHA" "$source_sha")
+            if [[ "${#changed[@]}" -gt 0 ]]; then
+              doc_only=true
+              for file in "${changed[@]}"; do
+                case "$file" in
+                  *.md|LICENSE*) ;;
+                  *) doc_only=false; break ;;
+                esac
+              done
+            fi
+          fi
+
+          {
+            echo "source_sha=${source_sha}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "build_version=${RELEASE_TAG:-$source_sha}"
+            echo "doc_only=${doc_only}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Find reusable successful jobs for fixed commit
         id: reuse
+        if: steps.source.outputs.doc_only != 'true'
         uses: actions/github-script@v7
         env:
-          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+          REUSE_RUN_ID: ${{ inputs.reuse_run_id || '' }}
+          FORCE_CHECKS: ${{ inputs.force_checks && 'true' || 'false' }}
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         with:
           script: |
-            core.setOutput('full_tests', 'false');
-            core.setOutput('mihomo', 'false');
-            core.setOutput('installer_syntax', 'false');
-            const id = process.env.REUSE_RUN_ID;
-            if (!id) return;
-            if (!/^[1-9][0-9]*$/.test(id)) throw new Error('Invalid reuse run ID');
-            const args = {...context.repo, run_id: Number(id)};
-            const {data: run} = await github.rest.actions.getWorkflowRun(args);
-            if (run.head_sha !== process.env.SOURCE_SHA || run.path !== '.github/workflows/ci.yml' || run.status !== 'completed') {
-              throw new Error('Previous run does not match the fixed source or workflow');
+            if (process.env.FORCE_CHECKS === 'true') {
+              core.setOutput('jobs', '[]');
+              return;
             }
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...args, filter: 'latest', per_page: 100});
-            const test = jobs.find(job => job.name === 'Test');
-            const passed = name => test?.steps?.some(step => step.name === name && step.conclusion === 'success');
-            if (passed('Verify fixed release source') && passed('Run tests')) {
-              core.setOutput('full_tests', 'true');
-              core.info(`Reusing successful full tests from run ${id} for ${run.head_sha}`);
-            }
-            if (passed('Verify fixed release source') && passed('Verify Mihomo WG client')) {
-              core.setOutput('mihomo', 'true');
-            }
-            if (passed('Verify fixed release source') && passed('Validate installer syntax')) {
-              core.setOutput('installer_syntax', 'true');
+            const repoFull = `${context.repo.owner}/${context.repo.repo}`;
+            const trustedBranch = name =>
+              ['main', 'master', 'dev'].includes(name) ||
+              /^v\d+\.\d+\.\d+$/.test(name || '') ||
+              (name || '').startsWith('release/');
+            const trustedRun = run =>
+              run.id !== context.runId &&
+              run.head_sha === process.env.SOURCE_SHA &&
+              run.path === '.github/workflows/ci.yml' &&
+              run.status === 'completed' &&
+              run.head_repository?.full_name === repoFull &&
+              ['push', 'workflow_dispatch'].includes(run.event) &&
+              trustedBranch(run.head_branch);
+
+            const candidateRuns = [];
+            const explicitId = (process.env.REUSE_RUN_ID || '').trim();
+            if (explicitId) {
+              if (!/^[1-9][0-9]*$/.test(explicitId)) throw new Error('Invalid reuse run ID');
+              const {data: run} = await github.rest.actions.getWorkflowRun({...context.repo, run_id: Number(explicitId)});
+              if (!trustedRun(run)) {
+                throw new Error('Specified reuse_run_id does not match fixed source or trusted workflow');
+              }
+              candidateRuns.push(run);
+            } else {
+              const {data} = await github.rest.actions.listWorkflowRunsForRepo({
+                ...context.repo,
+                head_sha: process.env.SOURCE_SHA,
+                status: 'completed',
+                per_page: 20,
+              });
+              for (const run of data.workflow_runs || []) {
+                if (trustedRun(run)) candidateRuns.push(run);
+              }
             }
 
+            const passed = new Set();
+            for (const run of candidateRuns) {
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                ...context.repo,
+                run_id: run.id,
+                filter: 'latest',
+                per_page: 100,
+              });
+              for (const job of jobs) {
+                if (job.status === 'completed' && job.conclusion === 'success') {
+                  passed.add(job.name);
+                }
+              }
+            }
+            const list = [...passed].sort();
+            if (list.length > 0) {
+              core.info(`Reusing ${list.length} passed job(s) for ${process.env.SOURCE_SHA}: ${list.join(', ')}`);
+            }
+            core.setOutput('jobs', JSON.stringify(list));
+
+  test:
+    name: Test (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    needs: [plan]
+    if: needs.plan.outputs.doc_only != 'true'
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - unit-and-installer
+          - singbox-wg-xray
+          - singbox-wg-singbox
+          - singbox-health
+          - singbox-lifecycle
+          - singbox-policy
+          - singbox-core
+    steps:
+      - name: Check reusable shard result
+        id: check_reuse
+        env:
+          REUSED_JOBS: ${{ needs.plan.outputs.reused_jobs }}
+          JOB_NAME: Test (${{ matrix.shard }})
+        run: |
+          if jq -e --arg name "$JOB_NAME" 'index($name) != null or index("Test") != null' <<< "$REUSED_JOBS" >/dev/null; then
+            echo "Reusing passed result for $JOB_NAME on ${{ needs.plan.outputs.source_sha }}"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check_reuse.outputs.skip != 'true'
+        with:
+          ref: ${{ needs.plan.outputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Set up Go
+        if: steps.check_reuse.outputs.skip != 'true'
         uses: actions/setup-go@v5
         with:
           go-version: '1.27.3'
           cache: true
 
       - name: Prepare kernel modules
+        if: steps.check_reuse.outputs.skip != 'true'
         run: |
           sudo modprobe tun
           sudo modprobe tcp_bbr
 
-      - name: Run tests
-        if: steps.reuse.outputs.full_tests != 'true'
-        run: |
-          make test TEST_EXEC="sudo -E"
-
-      - name: Verify Mihomo WG client
-        if: steps.reuse.outputs.mihomo != 'true'
+      - name: Run shard tests
+        if: steps.check_reuse.outputs.skip != 'true'
         shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          curl --fail --location --retry 3 --output "$RUNNER_TEMP/mihomo.gz" https://github.com/MetaCubeX/mihomo/releases/download/v1.19.31/mihomo-linux-amd64-v1.19.31.gz
-          echo "d5e74bbddbdfff49a1aef7775bf5911da59f0d7196ed509a0ac914b3653dd5f1  $RUNNER_TEMP/mihomo.gz" | sha256sum -c -
-          gzip -dc "$RUNNER_TEMP/mihomo.gz" > "$RUNNER_TEMP/mihomo"
-          chmod 700 "$RUNNER_TEMP/mihomo"
-          go test -mod=readonly -v -race -count=1 -timeout 2m -exec "sudo env WG_MIHOMO_BIN=$RUNNER_TEMP/mihomo" -tags "with_quic with_utls with_wireguard with_gvisor with_acme with_clash_api with_mihomo_integration" -run '^TestWireGuardRealityClients$' ./internal/kernel/singbox
-          WG_MIHOMO_BIN="$RUNNER_TEMP/mihomo" go test -mod=readonly -v -race -count=1 -timeout 3m -tags "with_quic with_utls with_wireguard with_gvisor with_acme with_clash_api with_mihomo_integration" -run '^TestDirectWireGuardMihomo$' ./internal/directwg
-
-      - name: Validate installer syntax
-        if: steps.reuse.outputs.installer_syntax != 'true'
-        run: |
-          for script in install.sh tests/install_*_test.sh tests/singbox_isolated_install.sh; do
-            bash -n "$script"
-          done
-          bash tests/install_privacy_test.sh
-          python3 -c 'import ast, pathlib; [ast.parse(path.read_text(encoding="utf-8")) for path in pathlib.Path("tests").glob("*.py")]'
+          tags="with_quic with_utls with_wireguard with_gvisor with_acme with_clash_api"
+          split_regex='^(TestWireGuardRelayRuntime|TestHealthActualChainsFailureAndRecovery|TestSingBoxRuntimeUserLifecycle|TestSingBoxRuntimeUDPUserLifecycle|TestXrayVLESSHealthWithSingboxSSLanding|TestBlockLogRulesTCPUDPReloadAndDisabled|TestBlockLogRelayKeepsLandingUnknownAndEntryUser|TestRouteConditionsRuntime|TestSourcePolicyRuntime|TestSourcePolicyRelayRuntime|TestSourcePolicyModesRuntime)$'
+          case "$SHARD" in
+            unit-and-installer)
+              for script in install.sh tests/install_*_test.sh tests/singbox_isolated_install.sh; do
+                bash -n "$script"
+              done
+              python3 -c 'import ast, pathlib; [ast.parse(path.read_text(encoding="utf-8")) for path in pathlib.Path("tests").glob("*.py")]'
+              make test-scripts
+              mapfile -t pkgs < <(go list -mod=readonly -tags "$tags" ./... | grep -vx 'github.com/P0me1oo/YZ-Agent/internal/kernel/singbox')
+              test "${#pkgs[@]}" -gt 0
+              go test -mod=readonly -v -race -count=1 -timeout 15m -exec "sudo -E" -tags "$tags" "${pkgs[@]}"
+              make test-deps
+              curl --fail --location --retry 3 --output "$RUNNER_TEMP/mihomo.gz" https://github.com/MetaCubeX/mihomo/releases/download/v1.19.31/mihomo-linux-amd64-v1.19.31.gz
+              echo "d5e74bbddbdfff49a1aef7775bf5911da59f0d7196ed509a0ac914b3653dd5f1  $RUNNER_TEMP/mihomo.gz" | sha256sum -c -
+              gzip -dc "$RUNNER_TEMP/mihomo.gz" > "$RUNNER_TEMP/mihomo"
+              chmod 700 "$RUNNER_TEMP/mihomo"
+              go test -mod=readonly -v -race -count=1 -timeout 2m -exec "sudo env WG_MIHOMO_BIN=$RUNNER_TEMP/mihomo" -tags "$tags with_mihomo_integration" -run '^TestWireGuardRealityClients$' ./internal/kernel/singbox
+              WG_MIHOMO_BIN="$RUNNER_TEMP/mihomo" go test -mod=readonly -v -race -count=1 -timeout 3m -tags "$tags with_mihomo_integration" -run '^TestDirectWireGuardMihomo$' ./internal/directwg
+              ;;
+            singbox-wg-xray)
+              go test -mod=readonly -v -race -count=1 -timeout 15m -exec "sudo -E" -tags "$tags" -run '^TestWireGuardRelayRuntime$/^xray/' ./internal/kernel/singbox
+              ;;
+            singbox-wg-singbox)
+              go test -mod=readonly -v -race -count=1 -timeout 15m -exec "sudo -E" -tags "$tags" -run '^TestWireGuardRelayRuntime$/^singbox/' ./internal/kernel/singbox
+              ;;
+            singbox-health)
+              go test -mod=readonly -v -race -count=1 -timeout 15m -exec "sudo -E" -tags "$tags" -run '^TestHealthActualChainsFailureAndRecovery$' ./internal/kernel/singbox
+              ;;
+            singbox-lifecycle)
+              go test -mod=readonly -v -race -count=1 -timeout 15m -exec "sudo -E" -tags "$tags" -run '^(TestSingBoxRuntimeUserLifecycle|TestSingBoxRuntimeUDPUserLifecycle|TestXrayVLESSHealthWithSingboxSSLanding)$' ./internal/kernel/singbox
+              ;;
+            singbox-policy)
+              go test -mod=readonly -v -race -count=1 -timeout 15m -exec "sudo -E" -tags "$tags" -run '^(TestBlockLogRulesTCPUDPReloadAndDisabled|TestBlockLogRelayKeepsLandingUnknownAndEntryUser|TestRouteConditionsRuntime|TestSourcePolicyRuntime|TestSourcePolicyRelayRuntime|TestSourcePolicyModesRuntime)$' ./internal/kernel/singbox
+              ;;
+            singbox-core)
+              go test -mod=readonly -v -race -count=1 -timeout 15m -exec "sudo -E" -tags "$tags" -skip "$split_regex" ./internal/kernel/singbox
+              ;;
+            *)
+              echo "Unknown test shard: $SHARD" >&2
+              exit 1
+              ;;
+          esac
 
   firewall-native:
     name: Native firewall (${{ matrix.backend }}, ${{ matrix.redirect }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    needs: [plan]
+    if: needs.plan.outputs.doc_only != 'true'
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         backend: [ufw, firewalld]
         redirect: [nftables, iptables]
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.release_tag || github.ref }}
-          persist-credentials: false
-      - name: Read fixed firewall source
-        id: source
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Verify reusable native firewall result
-        id: reuse
-        uses: actions/github-script@v7
+      - name: Check reusable native firewall result
+        id: check_reuse
         env:
-          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
-          EXPECTED_JOB: Native firewall (${{ matrix.backend }}, ${{ matrix.redirect }})
+          REUSED_JOBS: ${{ needs.plan.outputs.reused_jobs }}
+          JOB_NAME: Native firewall (${{ matrix.backend }}, ${{ matrix.redirect }})
+        run: |
+          if jq -e --arg name "$JOB_NAME" 'index($name) != null' <<< "$REUSED_JOBS" >/dev/null; then
+            echo "Reusing passed result for $JOB_NAME on ${{ needs.plan.outputs.source_sha }}"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check_reuse.outputs.skip != 'true'
         with:
-          script: |
-            core.setOutput('firewall', 'false');
-            const id = process.env.REUSE_RUN_ID;
-            if (!id) return;
-            if (!/^[1-9][0-9]*$/.test(id)) throw new Error('Invalid reuse run ID');
-            const args = {...context.repo, run_id: Number(id)};
-            const {data: run} = await github.rest.actions.getWorkflowRun(args);
-            if (run.head_sha !== process.env.SOURCE_SHA || run.path !== '.github/workflows/ci.yml' || run.status !== 'completed') {
-              throw new Error('Previous run does not match the fixed source or workflow');
-            }
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...args, filter: 'latest', per_page: 100});
-            if (jobs.some(job => job.name === process.env.EXPECTED_JOB && job.conclusion === 'success')) {
-              core.setOutput('firewall', 'true');
-              core.info(`Reusing ${process.env.EXPECTED_JOB} from run ${id} for ${run.head_sha}`);
-            }
+          ref: ${{ needs.plan.outputs.source_sha }}
+          persist-credentials: false
+
       - uses: actions/setup-go@v5
-        if: steps.reuse.outputs.firewall != 'true'
+        if: steps.check_reuse.outputs.skip != 'true'
         with:
           go-version: '1.27.3'
           cache: true
+
       - name: Build isolated firewall tests
-        if: steps.reuse.outputs.firewall != 'true'
+        if: steps.check_reuse.outputs.skip != 'true'
         run: |
           CGO_ENABLED=0 go test -mod=readonly -c -o "$RUNNER_TEMP/firewall-linux.test" ./internal/firewall
           CGO_ENABLED=0 go test -mod=readonly -c -tags "with_quic with_utls with_wireguard with_gvisor with_acme with_clash_api" -o "$RUNNER_TEMP/service-linux.test" ./internal/service
+
       - name: Prepare disposable rootfs
-        if: steps.reuse.outputs.firewall != 'true'
+        if: steps.check_reuse.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -219,8 +349,9 @@ jobs:
               sudo ln -s "$target" "$rootfs/dev/$name"
             fi
           done
+
       - name: Verify native rule lifecycle and source traffic
-        if: steps.reuse.outputs.firewall != 'true'
+        if: steps.check_reuse.outputs.skip != 'true'
         env:
           FIREWALL_BACKEND: ${{ matrix.backend }}
           REDIRECT_BACKEND: ${{ matrix.redirect }}
@@ -231,9 +362,12 @@ jobs:
 
   build:
     name: Build
-    runs-on: ubuntu-latest
-    needs: [test, firewall-native]
+    runs-on: ubuntu-24.04
+    needs: [plan]
+    if: needs.plan.outputs.doc_only != 'true'
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         include:
           - goos: linux
@@ -243,7 +377,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.test.outputs.source_sha }}
+          ref: ${{ needs.plan.outputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -255,7 +389,7 @@ jobs:
 
       - name: Build
         env:
-          VERSION: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || needs.test.outputs.source_sha }}
+          VERSION: ${{ needs.plan.outputs.build_version }}
         run: |
           if [ "${{ matrix.goarch }}" = "amd64" ]; then
             make build-linux
@@ -265,9 +399,9 @@ jobs:
 
       - name: Verify build source and target
         env:
-          SOURCE_COMMIT: ${{ needs.test.outputs.source_sha }}
+          SOURCE_COMMIT: ${{ needs.plan.outputs.source_sha }}
           TARGET_ARCH: ${{ matrix.goarch }}
-          BUILD_VERSION: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || needs.test.outputs.source_sha }}
+          BUILD_VERSION: ${{ needs.plan.outputs.build_version }}
         run: |
           set -euo pipefail
           cmp "yz-agent-linux-${TARGET_ARCH}" "xboard-node-linux-${TARGET_ARCH}"
@@ -317,16 +451,20 @@ jobs:
 
   build-docker:
     name: Build & Push Docker Image
-    runs-on: ubuntu-latest
-    needs: [test, build]
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_docker && inputs.release_tag != ''
+    runs-on: ubuntu-24.04
+    needs: [plan, test, firewall-native, build]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_docker &&
+      needs.plan.outputs.release_tag != '' &&
+      needs.plan.outputs.doc_only != 'true'
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.test.outputs.source_sha }}
+          ref: ${{ needs.plan.outputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -351,20 +489,20 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           build-args: |
-            NODE_VERSION=${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || needs.test.outputs.source_sha }}
-            SOURCE_COMMIT=${{ needs.test.outputs.source_sha }}
+            NODE_VERSION=${{ needs.plan.outputs.build_version }}
+            SOURCE_COMMIT=${{ needs.plan.outputs.source_sha }}
           tags: |
-            ghcr.io/p0me1oo/yz-agent:${{ needs.test.outputs.source_sha }}
+            ghcr.io/p0me1oo/yz-agent:${{ needs.plan.outputs.source_sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ needs.test.outputs.source_sha }}
-            org.opencontainers.image.version=${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || needs.test.outputs.source_sha }}
+            org.opencontainers.image.revision=${{ needs.plan.outputs.source_sha }}
+            org.opencontainers.image.version=${{ needs.plan.outputs.build_version }}
 
       - name: Verify image versions before publishing release aliases
         env:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-          SOURCE_COMMIT: ${{ needs.test.outputs.source_sha }}
-          BUILD_VERSION: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || needs.test.outputs.source_sha }}
+          SOURCE_COMMIT: ${{ needs.plan.outputs.source_sha }}
+          BUILD_VERSION: ${{ needs.plan.outputs.build_version }}
         run: |
           set -euo pipefail
           image_index=$(docker buildx imagetools inspect "ghcr.io/p0me1oo/yz-agent@$IMAGE_DIGEST" --raw)
@@ -380,10 +518,10 @@ jobs:
           echo "Image digest: $IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish verified release aliases
-        if: inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/')
+        if: needs.plan.outputs.release_tag != ''
         env:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-          RELEASE_VERSION: ${{ inputs.release_tag || github.ref_name }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.release_tag }}
         run: |
           docker buildx imagetools create \
             --tag "ghcr.io/p0me1oo/yz-agent:$RELEASE_VERSION" \
@@ -392,20 +530,23 @@ jobs:
 
   release:
     name: Release
-    runs-on: ubuntu-latest
-    needs: [test, build, build-docker]
+    runs-on: ubuntu-24.04
+    needs: [plan, test, firewall-native, build, build-docker]
     if: >-
       always() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.doc_only != 'true' &&
+      needs.plan.outputs.release_tag != '' &&
       needs.test.result == 'success' &&
+      needs.firewall-native.result == 'success' &&
       needs.build.result == 'success' &&
-      (needs.build-docker.result == 'success' || needs.build-docker.result == 'skipped') &&
-      (inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/'))
+      (needs.build-docker.result == 'success' || needs.build-docker.result == 'skipped')
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.test.outputs.source_sha }}
+          ref: ${{ needs.plan.outputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Download all artifacts
@@ -421,8 +562,8 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'dev' }}
-          make_latest: ${{ inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/') }}
+          tag_name: ${{ needs.plan.outputs.release_tag }}
+          make_latest: true
           files: |
             dist/yz-agent-linux-amd64
             dist/yz-agent-linux-arm64
