@@ -90,7 +90,12 @@ func TestLateHTTPResultCannotReplaceNewWebSocketSnapshot(t *testing.T) {
 	s.updateUserState(oldUsers)
 	s.controlVersion.accept(panel.StateVersion{Epoch: "test-control", Sequence: 1})
 	s.pullResults = make(chan pullResult, 1)
-	s.certRenewed = func() bool { return true }
+	renewed := true
+	s.certRenewed = func() bool {
+		value := renewed
+		renewed = false
+		return value
+	}
 	delayed := &delayedRealtimeSource{
 		started: make(chan struct{}), release: make(chan struct{}),
 		snapshot: controlplane.Snapshot{Config: oldConfig, Users: oldUsers, ControlVersion: panel.StateVersion{Epoch: "test-control", Sequence: 2}},
@@ -112,8 +117,12 @@ func TestLateHTTPResultCannotReplaceNewWebSocketSnapshot(t *testing.T) {
 	if s.lastConfig.ServerPort != 10002 || s.lastUserHash != computeUserHash(newUsers) {
 		t.Fatal("迟到的 HTTP 结果覆盖了最新推送")
 	}
-	if !s.pendingCertReload {
-		t.Fatal("丢弃旧响应时丢失了证书续期通知")
+	if !renewed {
+		t.Fatal("迟到控制快照消费了本地续期通知")
+	}
+	s.applyCertificateRenewal(ctx)
+	if renewed || s.lastConfig.ServerPort != 10002 {
+		t.Fatal("本地续期未沿用最新控制配置")
 	}
 }
 

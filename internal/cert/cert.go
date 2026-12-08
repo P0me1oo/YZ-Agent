@@ -515,7 +515,7 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 	magic = certmagic.New(cache, certmagic.Config{
 		Storage: storage,
 		OnEvent: func(evtCtx context.Context, event string, data map[string]any) error {
-			// Only react to renewals; initial load happens explicitly after ObtainCertSync.
+			// Initial material is published by manageACME; later renewals publish here.
 			if event == "cert_failed" && generation == m.generation.Load() {
 				m.renewalStatus(resolveModeFor(cfg), "自动续期失败，请检查验证设置与节点日志")
 			}
@@ -569,26 +569,40 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 	acmeCtx, acmeCancel := context.WithCancel(ctx)
 	m.acmeCancel = acmeCancel
 
-	if err := magic.ObtainCertSync(acmeCtx, m.cfg.Domain); err != nil {
+	if err := m.manageACME(acmeCtx, magic, m.cfg.Domain); err != nil {
 		acmeCancel()
-		return fmt.Errorf("obtain certificate: %w", err)
-	}
-
-	issuerKey := magic.Issuers[0].IssuerKey()
-	if err := m.loadPEMFromStorage(acmeCtx, storage, issuerKey, m.cfg.Domain); err != nil {
-		acmeCancel()
-		return fmt.Errorf("load cert from storage: %w", err)
-	}
-
-	if err := magic.ManageAsync(acmeCtx, []string{m.cfg.Domain}); err != nil {
-		acmeCancel()
-		return fmt.Errorf("start cert manager: %w", err)
+		return err
 	}
 
 	m.acmeCancel = acmeCancel
 	m.acmeFingerprint = acmeFingerprint(m.cfg)
 	m.acmeStarted = true
 	initialized = true
+	return nil
+}
+
+// 有效缓存立即加载并异步续期；过期或缺失时先同步恢复，避免过期材料阻止维护注册。
+func (m *Manager) manageACME(ctx context.Context, magic *certmagic.Config, domain string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	issuer := magic.Issuers[0].IssuerKey()
+	certPEM, keyPEM, err := readPEMFromStorage(ctx, magic.Storage, issuer, domain)
+	if err == nil && magic.Storage.Exists(ctx, certmagic.StorageKeys.SiteMeta(issuer, domain)) {
+		m.storePEM(certPEM, keyPEM)
+		if err := magic.ManageAsync(ctx, []string{domain}); err != nil {
+			return fmt.Errorf("start cert manager: %w", err)
+		}
+		return nil
+	}
+	initial, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := magic.ManageSync(initial, []string{domain}); err != nil {
+		return fmt.Errorf("manage certificate: %w", err)
+	}
+	if err := m.loadPEMFromStorage(initial, magic.Storage, issuer, domain); err != nil {
+		return fmt.Errorf("load cert from storage: %w", err)
+	}
 	return nil
 }
 

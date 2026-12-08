@@ -153,7 +153,7 @@ type Service struct {
 	pendingStore *pendingReportStore
 	status       func(RuntimeStatus)
 	timeConsumer string
-	// certRenewed 默认读取证书管理器；测试可替换以验证轮询失败语义。
+	// certRenewed 由主循环读取，证书应用不依赖面板轮询是否成功。
 	certRenewed func() bool
 }
 
@@ -173,7 +173,6 @@ type pullResult struct {
 	users          []model.UserSpec
 	configHash     string
 	userHash       string
-	certChanged    bool
 	generation     uint64
 	controlVersion panel.StateVersion
 	deviceVersion  panel.StateVersion
@@ -425,6 +424,7 @@ func (s *Service) Run(ctx context.Context) (runErr error) {
 
 		case at := <-speedTicker.C:
 			s.speedTracker.SampleThrottled(at)
+			s.applyCertificateRenewal(ctx)
 		case <-trackTicker.C:
 			s.updateOperations(ctx)
 			s.refreshSourcePolicyAsync(ctx)
@@ -930,15 +930,8 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		}
 		s.pullBackoff.onSuccess()
 
-		// 只有 REST 请求成功后才消费证书续期标记。请求失败时保留该标记，
-		// 让下一次对账仍能触发内核重载；请求期间新发生的续期也会被本次结果带上。
-		takeCertRenewal := s.certRenewed
-		if takeCertRenewal == nil {
-			takeCertRenewal = s.cert.CertRenewed
-		}
 		result := pullResult{
-			fromPoll:    true,
-			certChanged: takeCertRenewal(), generation: startedGeneration,
+			fromPoll: true, generation: startedGeneration,
 			controlVersion: snapshot.ControlVersion, deviceVersion: snapshot.DeviceVersion,
 			deviceUsers: snapshot.DeviceUsers,
 		}
@@ -967,7 +960,6 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	if result.fromPoll {
 		s.pullPending.Store(false)
 	}
-	s.pendingCertReload = s.pendingCertReload || result.certChanged
 	if result.generation != s.controlGeneration {
 		s.requestWSResync(ctx, "discarded_snapshot")
 		return
@@ -980,20 +972,18 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		return
 	}
 	s.wsResyncPending.Store(false)
-	result.certChanged = s.pendingCertReload
-	s.pendingCertReload = false
 	s.applyDeviceSnapshot(result.deviceVersion, result.deviceUsers)
 	if result.config != nil {
 		// 名单和其他配置一样，只在顺序校验通过后由主循环应用。
 		s.applyDeviceIPExclude(result.config)
 		s.applySchedulingTargets(result.config)
-		if result.configHash != "" && result.configHash == s.lastConfigHash && !result.certChanged {
+		if result.configHash != "" && result.configHash == s.lastConfigHash {
 			result.config = nil
 		}
 	}
 	s.wsSynchronized = s.wsClient != nil && s.wsClient.IsConnected()
 
-	needsReload := result.config != nil || result.certChanged
+	needsReload := result.config != nil
 	usersChanged := result.users != nil && result.userHash != s.lastUserHash
 	if !needsReload {
 		if usersChanged {
@@ -1004,20 +994,11 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		return
 	}
 
-	if result.certChanged {
-		s.logger().Info("certificate renewed, kernel restart needed")
-	}
-
 	if usersChanged {
 		s.prepareUserState(result.users)
 	}
 
-	applied := false
-	if result.config != nil {
-		applied = s.applyConfigUpdate(ctx, result.config, result.configHash)
-	} else {
-		applied = s.applyChanges(ctx, true, false)
-	}
+	applied := s.applyConfigUpdate(ctx, result.config, result.configHash)
 	if !applied {
 		s.resetPollingState()
 		return
@@ -1135,15 +1116,16 @@ func (s *Service) startKernel(ctx context.Context, nc *model.NodeSpec, users []m
 	} else if (nc.SourcePolicy.Enabled() || nc.HasRelayFirewall()) && !s.prepareFirewall(ctx, nc, users) {
 		return false
 	}
-	if err := s.kernel.Start(prepared, users, s.tlsCert()); err != nil {
-		s.failRuntime("启动内核失败", nc, users, err)
+	material := s.tlsCert()
+	if err := kernel.StartContext(ctx, s.kernel, prepared, users, material); err != nil {
+		s.failRuntimeWithTLS("启动内核失败", nc, users, material, err)
 		return false
 	}
 	if nc.ManagesFirewall() && !s.applyFirewall(ctx, nc, users) {
 		return false
 	}
 
-	s.runtimeApplied(nc, users)
+	s.runtimeApplied(nc, users, material)
 
 	// Initialize node logger on first successful start
 	if s.nodeLog == nil {
@@ -1397,7 +1379,7 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 	}
 	if len(s.lastUsers) == 0 && !isLanding {
 		s.stopKernel()
-		s.runtimeApplied(nil, nil)
+		s.runtimeApplied(nil, nil, s.tlsCert())
 		s.meterSwitchPending = false
 		return true
 	}
@@ -1417,14 +1399,15 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 		s.sourcePolicyFailureHash = s.failedRuntimeHash
 		return false
 	}
-	if err := s.kernel.Reload(prepared, s.lastUsers, s.tlsCert()); err != nil {
-		s.failRuntime("重载内核失败", s.lastConfig, s.lastUsers, err)
+	material := s.tlsCert()
+	if err := kernel.ReloadContext(ctx, s.kernel, prepared, s.lastUsers, material); err != nil {
+		s.failRuntimeWithTLS("重载内核失败", s.lastConfig, s.lastUsers, material, err)
 		return false
 	}
 	if s.lastConfig.ManagesFirewall() && !s.applyFirewall(ctx, s.lastConfig, s.lastUsers) {
 		return false
 	}
-	s.runtimeApplied(s.lastConfig, s.lastUsers)
+	s.runtimeApplied(s.lastConfig, s.lastUsers, material)
 	if s.nodeLog != nil {
 		s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
 	}

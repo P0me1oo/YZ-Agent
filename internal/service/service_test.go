@@ -34,6 +34,7 @@ type fakeKernel struct {
 	addCalls    int
 	removeCalls int
 	startUsers  []model.UserSpec
+	onReload    func(kernel.TLSCert)
 
 	onUpdateUsers func([]model.UserSpec)
 	onAddUsers    func([]model.UserSpec)
@@ -109,6 +110,9 @@ func (f *fakeKernel) IsRunning() bool { return f.running }
 func (f *fakeKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	_, _, _ = nodeConfig, users, tls
 	f.reloadCalls++
+	if f.onReload != nil {
+		f.onReload(tls)
+	}
 	return f.reloadErr
 }
 
@@ -175,15 +179,14 @@ func newTestService(k *fakeKernel) *Service {
 	return s
 }
 
-func TestPullConsumesCertRenewalOnlyAfterSuccessfulPoll(t *testing.T) {
+func TestPollingDoesNotConsumeLocalCertificateRenewal(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		pollErr   error
-		wantCalls int
 		wantEvent bool
 	}{
 		{name: "poll failure", pollErr: errors.New("panel unavailable")},
-		{name: "poll success", wantCalls: 1, wantEvent: true},
+		{name: "poll success", wantEvent: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s := newTestService(&fakeKernel{})
@@ -203,13 +206,13 @@ func TestPullConsumesCertRenewalOnlyAfterSuccessfulPoll(t *testing.T) {
 			if s.pullActive.Load() {
 				t.Fatal("REST 轮询未结束")
 			}
-			if calls != test.wantCalls {
-				t.Fatalf("证书续期标记读取次数 = %d，预期 %d", calls, test.wantCalls)
+			if calls != 0 {
+				t.Fatalf("HTTP 轮询不应消费本地证书事件，实际 %d 次", calls)
 			}
 			select {
-			case result := <-s.pullResults:
-				if !test.wantEvent || !result.certChanged {
-					t.Fatalf("轮询结果中的续期状态不正确: %#v", result)
+			case <-s.pullResults:
+				if !test.wantEvent {
+					t.Fatal("失败轮询不应产生控制快照")
 				}
 			default:
 				if test.wantEvent {

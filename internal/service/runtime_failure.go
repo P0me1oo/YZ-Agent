@@ -31,8 +31,12 @@ func (s *Service) tlsCert() kernel.TLSCert {
 
 // 失败只终止当前节点的运行，保留控制通道接收修正配置，不再启动旧配置。
 func (s *Service) failRuntime(operation string, nc *model.NodeSpec, users []model.UserSpec, err error) {
+	s.failRuntimeWithTLS(operation, nc, users, s.tlsCert(), err)
+}
+
+func (s *Service) failRuntimeWithTLS(operation string, nc *model.NodeSpec, users []model.UserSpec, material kernel.TLSCert, err error) {
 	s.reportXrayCrash(operation, err)
-	s.failedRuntimeHash = runtimeAttemptHash(nc, users, s.tlsCert())
+	s.failedRuntimeHash = runtimeAttemptHash(nc, users, material)
 	s.runtimeErrorID = fmt.Sprintf("%d", time.Now().UnixNano())
 	s.runtimeError = fmt.Errorf("%s: %w", operation, err)
 	logger := s.nodeLog
@@ -80,18 +84,44 @@ func (s *Service) prepareRuntime(ctx context.Context, nc *model.NodeSpec, users 
 	return true
 }
 
-func (s *Service) runtimeApplied(nc *model.NodeSpec, users []model.UserSpec) {
+func (s *Service) runtimeApplied(nc *model.NodeSpec, users []model.UserSpec, material kernel.TLSCert) {
 	s.xrayCrashReported = false
 	s.failedRuntimeHash = ""
 	s.runtimeError = nil
 	s.runtimeErrorID = ""
 	s.appliedState.Config = nc
 	s.appliedState.Users = users
-	s.appliedState.TLSHash = s.currentTLSHash()
+	// 续期可能在核心启动期间发布下一份材料；这里只确认真正传给核心的版本。
+	s.appliedState.TLSHash = tlsMaterialHash(material)
 	s.notifyStatus(RuntimeRunning)
 }
 
 func (s *Service) currentTLSHash() string {
-	tls := s.tlsCert()
-	return fmt.Sprintf("%x/%x", sha256.Sum256(tls.CertPEM), sha256.Sum256(tls.KeyPEM))
+	return tlsMaterialHash(s.tlsCert())
+}
+
+func tlsMaterialHash(material kernel.TLSCert) string {
+	return fmt.Sprintf("%x/%x", sha256.Sum256(material.CertPEM), sha256.Sum256(material.KeyPEM))
+}
+
+// 本地证书变化与控制快照在同一循环串行应用，网络断开或独立运行仍可换证。
+func (s *Service) applyCertificateRenewal(ctx context.Context) {
+	takeRenewal := s.certRenewed
+	if takeRenewal == nil {
+		takeRenewal = s.cert.CertRenewed
+	}
+	if takeRenewal() {
+		s.pendingCertReload = true
+	}
+	if !s.pendingCertReload || s.lastConfig == nil || ctx.Err() != nil {
+		return
+	}
+	s.pendingCertReload = false
+	if s.currentTLSHash() == s.appliedState.TLSHash {
+		return
+	}
+	s.logger().Info("certificate renewed, applying local certificate")
+	if !s.applyChanges(ctx, true, false) {
+		s.resetPollingState()
+	}
 }
