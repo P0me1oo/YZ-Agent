@@ -68,7 +68,7 @@ cmd_verify() {
 
   local tmpdir
   tmpdir=$(mktemp -d /tmp/yz-agent-release-verify.XXXXXX)
-  trap 'rm -rf "$tmpdir"' EXIT
+  trap "rm -rf '${tmpdir}'" RETURN
 
   gh release download "$tag" -R "$repo" --dir "$tmpdir"
 
