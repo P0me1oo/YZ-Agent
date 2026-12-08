@@ -20,7 +20,6 @@ const realtimeFallbackInterval = 10 * time.Second
 type StatePayload struct {
 	OnlineCount           *int                     `json:"online_count,omitempty"`
 	UserUsage             *UserUsageBatch          `json:"user_usage,omitempty"`
-	RelayEgress           any                      `json:"relay_egress,omitempty"`
 	IPConnectionCounts    map[int]map[string]int   `json:"ip_connection_counts,omitempty"`
 	Operations            any                      `json:"operations,omitempty"`
 	Alive                 map[int][]string         `json:"alive,omitempty"`
@@ -41,9 +40,6 @@ func (s StatePayload) mapValue() map[string]interface{} {
 	}
 	if s.UserUsage != nil {
 		out["user_usage"] = s.UserUsage
-	}
-	if s.RelayEgress != nil {
-		out["relay_egress"] = s.RelayEgress
 	}
 	if s.IPConnectionCounts != nil {
 		out["ip_connection_counts"] = s.IPConnectionCounts

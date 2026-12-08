@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/P0me1oo/YZ-Agent/internal/firewall"
+	"github.com/P0me1oo/YZ-Agent/internal/healthcheck"
 	"github.com/P0me1oo/YZ-Agent/internal/kernel"
 	"github.com/P0me1oo/YZ-Agent/internal/model"
 	"github.com/P0me1oo/YZ-Agent/internal/nlog"
@@ -89,7 +90,7 @@ func (s *Service) updateFirewall(ctx context.Context, node *model.NodeSpec, user
 func (s *Service) retrySourceFirewall(ctx context.Context) {
 	if s.firewallFailureHash == "" || s.failedRuntimeHash != s.firewallFailureHash || s.kernel.IsRunning() ||
 		time.Since(s.lastFirewallRetry) < 30*time.Second || s.lastConfig == nil ||
-		(len(s.lastUsers) == 0 && !s.lastConfig.IsRelayLanding() && s.lastConfig.Protocol != "balancer") {
+		(len(s.lastUsers) == 0 && !s.lastConfig.IsRelayLanding() && s.lastConfig.Protocol != "balancer" && !independentProbe(s.lastConfig)) {
 		return
 	}
 	s.lastFirewallRetry = time.Now()
@@ -103,8 +104,10 @@ func computeKernelConfigHash(node *model.NodeSpec) string {
 	}
 	copy := *node
 	copy.HealthCheck = nil
+	if independentProbe(node) {
+		copy.HealthCheck = &healthcheck.Config{Enabled: true, Identity: node.HealthCheck.Identity}
+	}
 	copy.CertificateRenew = ""
-	copy.RelayEgressTargets = nil
 	if node.Relay != nil {
 		relay := *node.Relay
 		relay.Firewall = nil

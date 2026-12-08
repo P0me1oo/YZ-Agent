@@ -233,3 +233,31 @@ func TestSourceFirewallRuntimeFailureStopsLandingAndDoesNotBypassOtherErrors(t *
 		t.Fatal("防火墙重试绕过了其他内核错误")
 	}
 }
+
+func TestPoolLandingFirewallFailureDoesNotRestartOrRelease(t *testing.T) {
+	k := &fakeKernel{protocols: []string{"shadowsocks"}}
+	s := newTestService(k)
+	fw := &lifecycleFirewall{kernel: k}
+	s.SetFirewallController(fw)
+	s.lastConfig = landingConfig()
+	s.lastConfig.Relay.EntryNodeID = 0
+	s.lastConfig.Relay.Firewall = &panel.RelayFirewallConfig{Version: 1, Status: "ready", Sources: []string{"192.0.2.1"}, ValidUntil: time.Now().Add(time.Minute).Unix()}
+	if !s.applyChanges(context.Background(), true, false) || !k.running {
+		t.Fatal("start failed")
+	}
+	config := *s.lastConfig
+	relay := *config.Relay
+	relay.Firewall = &panel.RelayFirewallConfig{Version: 1, Status: "pending"}
+	config.Relay = &relay
+	fw.err = errors.New("cannot verify full pool")
+	if !s.applyConfigUpdate(context.Background(), &config, computeConfigHash(&config)) {
+		t.Fatal("update rejected")
+	}
+	if !k.running || fw.releases != 0 || k.reloadCalls != 0 || s.firewallNotice.Load() == nil {
+		t.Fatal("failed policy changed runtime")
+	}
+	fw.err = nil
+	if !s.applyFirewall(context.Background(), &config, nil) || s.firewallNotice.Load() != nil {
+		t.Fatal("recovery not reported")
+	}
+}

@@ -31,6 +31,52 @@ func (s *delayedRealtimeSource) Poll(ctx context.Context) (controlplane.Snapshot
 	}
 }
 
+func TestRelayLandingReconnectAppliesLatestFirewallPolicy(t *testing.T) {
+	ctx := t.Context()
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	fw := &lifecycleFirewall{kernel: k}
+	s.SetFirewallController(fw)
+	s.pullResults = make(chan pullResult, 1)
+
+	old := landingConfig()
+	old.Relay.Firewall = &panel.RelayFirewallConfig{
+		Version: 1, Status: "ready", ValidUntil: time.Now().Add(time.Minute).Unix(),
+		Sources: []string{"8.8.8.8", "2606:4700:4700::1111"},
+	}
+	s.lastConfig, s.lastConfigHash = old, computeConfigHash(old)
+	s.appliedState.Config = old
+	s.appliedState.TLSHash = s.currentTLSHash()
+	s.controlVersion.accept(panel.StateVersion{Epoch: "test-control", Sequence: 1})
+
+	latest := landingConfig()
+	policy := *old.Relay.Firewall
+	policy.Sources = []string{"8.8.4.4", "2606:4700:4700::1111"}
+	latest.Relay.Firewall = &policy
+	release := make(chan struct{})
+	close(release)
+	s.source = &delayedRealtimeSource{
+		started: make(chan struct{}), release: release,
+		snapshot: controlplane.Snapshot{
+			Config: latest, ControlVersion: panel.StateVersion{Epoch: "test-control", Sequence: 2},
+		},
+	}
+
+	s.handleWSStatus(ctx, controlplane.StatusChange{Connected: true})
+	select {
+	case result := <-s.pullResults:
+		s.applyPullResult(ctx, result)
+	case <-time.After(time.Second):
+		t.Fatal("重连后未拉取最新配置")
+	}
+	if s.appliedState.Config != latest || len(fw.ports) != 1 {
+		t.Fatal("重连后未应用最新来源规则")
+	}
+	if !k.running || k.startCalls != 0 || k.reloadCalls != 0 || fw.releases != 0 {
+		t.Fatal("更新来源规则时重建了监听或撤回了防火墙")
+	}
+}
+
 func TestLateHTTPResultCannotReplaceNewWebSocketSnapshot(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

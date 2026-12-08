@@ -60,7 +60,6 @@ type Service struct {
 	kernel              kernel.Kernel
 	firewall            firewall.Controller
 	firewallNotice      atomic.Pointer[string]
-	relayEgress         atomic.Pointer[relayEgress]
 	lastFirewallRetry   time.Time
 	firewallFailureHash string
 	sourcePolicyState
@@ -334,10 +333,6 @@ func newReportBootID() string {
 }
 
 func (s *Service) Run(ctx context.Context) (runErr error) {
-	egressCtx, stopEgress := context.WithCancel(ctx)
-	egressDone := make(chan struct{})
-	go func() { defer close(egressDone); s.relayEgressLoop(egressCtx) }()
-	defer func() { stopEgress(); <-egressDone }()
 	// 后台任务启动前固定日志对象，等待首个配置时也保留节点归属。
 	if s.nodeLog == nil {
 		s.nodeLog = nlog.Scoped(s.cfg.LogScope(), s.cfg.Panel.NodeID, "agent")
@@ -2034,9 +2029,6 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	s.metricsMu.RUnlock()
 
 	m := make(map[string]interface{})
-	if report := s.relayEgress.Load(); report != nil {
-		m["relay_egress"] = report
-	}
 	if notice := s.firewallNotice.Load(); notice != nil {
 		m["firewall_warning"] = *notice
 	}
