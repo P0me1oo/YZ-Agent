@@ -1066,6 +1066,11 @@ func (s *Service) applyConfigUpdate(ctx context.Context, config *model.NodeSpec,
 			return false
 		}
 		s.appliedState.Config = config
+		// A full snapshot can change users together with health or renewal
+		// settings. Those settings avoid a reload, but users still need applying.
+		if computeUserHash(s.appliedState.Users) != computeUserHash(s.lastUsers) {
+			return s.applyUserUpdate(ctx, s.lastUsers, s.lastUserHash)
+		}
 		return true
 	}
 
