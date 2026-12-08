@@ -25,7 +25,7 @@ curl() {
             -o) output="$2"; shift 2 ;;
             -w) format="$2"; shift 2 ;;
             --connect-timeout|--max-time|--max-filesize|--range) shift 2 ;;
-            -q|-fsSL) shift ;;
+            -q|-fsSL|-fSL|-s) shift ;;
             https://*) url="$1"; shift ;;
             *) printf '未预期的 curl 参数：%s\n' "$1" >&2; return 1 ;;
         esac

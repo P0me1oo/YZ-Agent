@@ -1220,8 +1220,13 @@ query_latest_release() {
 
 download_release_file() {
     local url="$1" destination="$2" status index source checksum_url kind=checksum
+    local curl_options=(-q -fSL)
+    # 进度写入标准错误；通过管道执行安装器时仍按终端显示。
+    if [[ "$url" = */SHA256SUMS ]] || [ ! -t 2 ]; then
+        curl_options+=(-s)
+    fi
     if [ "$GITHUB_TIMED_OUT" -eq 0 ]; then
-        if curl -q -fsSL --connect-timeout 10 --max-time 120 --max-filesize 536870912 "$url" -o "$destination.part"; then
+        if curl "${curl_options[@]}" --connect-timeout 10 --max-time 120 --max-filesize 536870912 "$url" -o "$destination.part"; then
             if [[ "$url" != */SHA256SUMS ]] || grep -Eq '^[[:xdigit:]]{64}[[:blank:]]+\*?[^[:space:]]' "$destination.part"; then
                 mv "$destination.part" "$destination"
                 return
@@ -1260,7 +1265,7 @@ download_release_file() {
             cleanup_mirror_probe
             return 1
         fi
-        if curl -q -fsSL --connect-timeout 10 --max-time 120 --max-filesize 536870912 "${source}${url}" -o "$destination.part"; then
+        if curl "${curl_options[@]}" --connect-timeout 10 --max-time 120 --max-filesize 536870912 "${source}${url}" -o "$destination.part"; then
             mv "$destination.part" "$destination" || { cleanup_mirror_probe; return 1; }
             cleanup_mirror_probe
             return 0
