@@ -38,8 +38,11 @@ func (r *sourceProvisionFixture) InstallSourceTools(ctx context.Context, driver 
 		if driver == "nftables" {
 			r.available["nft"] = true
 		} else {
-			for _, name := range sourceIPTablesTools {
-				r.available[name] = true
+			r.available["ipset"] = true
+			if driver == "iptables" {
+				for _, name := range sourceIPTablesCommands {
+					r.available[name] = true
+				}
 			}
 		}
 	}
@@ -74,6 +77,88 @@ func TestSourceToolsOnlyProvisionForManagedSourceRestrictions(t *testing.T) {
 	}
 }
 
+func TestRelaySourceToolsOnlyCompleteExistingIPTables(t *testing.T) {
+	for _, test := range []struct {
+		name, configured, saved string
+		nft, ipset, incomplete  bool
+		wantInstall, wantError  bool
+	}{
+		{name: "UFW only missing ipset", wantInstall: true},
+		{name: "explicit iptables", configured: "iptables", nft: true, wantInstall: true},
+		{name: "saved iptables", saved: "iptables", nft: true, wantInstall: true},
+		{name: "available nft", nft: true},
+		{name: "available ipset", ipset: true},
+		{name: "missing restore command", incomplete: true, wantError: true},
+		{name: "explicit nft backend", configured: "nftables", wantError: true},
+		{name: "saved nft backend", saved: "nftables", wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			available := map[string]bool{"ufw": true, "nft": test.nft, "ipset": test.ipset}
+			for _, name := range sourceIPTablesCommands {
+				available[name] = true
+			}
+			if test.incomplete {
+				delete(available, "iptables-restore")
+			}
+			runner := &sourceProvisionFixture{
+				sourceCapabilities: sourceCapabilities{available: available, ufw: "Status: active"},
+			}
+			b := &systemBackend{
+				commands: runner,
+				cfg:      config.FirewallConfig{SourceBackend: test.configured},
+				state:    savedState{SourceDriver: test.saved},
+			}
+			plans := map[string]Plan{"landing": {Restricted: true, RelayRestricted: true}}
+			for range 2 {
+				err := b.prepareSourceTools(t.Context(), plans)
+				if (err != nil) != test.wantError || (test.wantError && !errors.Is(err, errSourceToolsMissing)) {
+					t.Fatalf("prepare: got %v, want missing tools = %t", err, test.wantError)
+				}
+			}
+			var want []string
+			if test.wantInstall {
+				want = []string{sourceIPSetOnly}
+				driver, err := b.selectSourceDriver(t.Context())
+				if test.saved == "" && (driver != "iptables" || err != nil) {
+					t.Fatalf("backend after installation = %q, error = %v", driver, err)
+				}
+			}
+			if !reflect.DeepEqual(runner.installed, want) {
+				t.Fatalf("installed = %v, want %v", runner.installed, want)
+			}
+		})
+	}
+}
+
+func TestRelayIPSetInstallationWaitsForPolicyAndPreservesRulesOnFailure(t *testing.T) {
+	installErr := errors.New("模拟软件安装失败")
+	available := map[string]bool{"ufw": true}
+	for _, name := range sourceIPTablesCommands {
+		available[name] = true
+	}
+	runner := &sourceProvisionFixture{
+		sourceCapabilities: sourceCapabilities{available: available, ufw: "Status: active"},
+		fail:               installErr,
+	}
+	b := &systemBackend{commands: runner, path: filepath.Join(t.TempDir(), "state.json")}
+	m := testManager(b)
+	node := verifiedLanding()
+	node.Relay.Firewall.Status = "pending"
+	if err := m.Prepare(t.Context(), "landing", node, "singbox"); err == nil || len(runner.installed) != 0 {
+		t.Fatalf("unverified policy attempted installation: %v, attempts %v", err, runner.installed)
+	}
+	node.Relay.Firewall.Status = "ready"
+	if err := m.Prepare(t.Context(), "landing", node, "singbox"); !errors.Is(err, installErr) {
+		t.Fatalf("installation error not reported: %v", err)
+	}
+	if !reflect.DeepEqual(runner.installed, []string{sourceIPSetOnly}) {
+		t.Fatalf("unexpected installation attempts: %v", runner.installed)
+	}
+	if _, err := os.Stat(b.path); !os.IsNotExist(err) || b.state.SourceDriver != "" {
+		t.Fatal("firewall ownership changed before dependency installation succeeded")
+	}
+}
+
 func TestSourceToolsPreferNFTAndPreserveBackendOwnership(t *testing.T) {
 	for _, test := range []struct {
 		name, configured, saved, want string
@@ -90,9 +175,10 @@ func TestSourceToolsPreferNFTAndPreserveBackendOwnership(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			runner := &sourceProvisionFixture{sourceCapabilities: sourceCapabilities{available: map[string]bool{"nft": test.nft}}}
 			if test.iptables {
-				for _, name := range sourceIPTablesTools {
+				for _, name := range sourceIPTablesCommands {
 					runner.available[name] = true
 				}
+				runner.available["ipset"] = true
 				runner.available["ufw"], runner.ufw = true, "Status: active"
 			}
 			b := &systemBackend{commands: runner, cfg: config.FirewallConfig{SourceBackend: test.configured}, state: savedState{SourceDriver: test.saved}}
@@ -129,9 +215,10 @@ func TestSourceToolsFailureDoesNotBypassProtection(t *testing.T) {
 				runner.fail = nil
 			}
 			if test.fallback {
-				for _, name := range sourceIPTablesTools {
+				for _, name := range sourceIPTablesCommands {
 					runner.available[name] = true
 				}
+				runner.available["ipset"] = true
 			}
 			b := &systemBackend{commands: runner, cfg: config.FirewallConfig{SourceBackend: test.configured}}
 			err := b.prepareSourceTools(t.Context(), map[string]Plan{"node": {Restricted: true}})
@@ -189,9 +276,7 @@ func sourceInstallerFixture(t *testing.T, manager string) (*sourceToolsInstaller
 			available["nft"] = true
 		}
 		if strings.Contains(strings.Join(args, " "), "ipset") {
-			for _, tool := range sourceIPTablesTools {
-				available[tool] = true
-			}
+			available["ipset"] = true
 		}
 		return nil
 	}
@@ -220,15 +305,38 @@ func TestSourcePackageInstallationUsesSupportedManagers(t *testing.T) {
 		})
 	}
 	i, available, calls := sourceInstallerFixture(t, "apt-get")
-	for _, name := range sourceIPTablesTools[:4] {
+	for _, name := range sourceIPTablesCommands {
 		available[name] = true
 	}
 	if err := i.install(t.Context(), "iptables"); err != nil {
 		t.Fatal(err)
 	}
 	last := (*calls)[len(*calls)-1]
-	if last[len(last)-1] != "ipset" || strings.Contains(strings.Join(last, " "), "nftables") {
+	if last[len(last)-1] != "ipset" || strings.Contains(strings.Join(last, " "), "iptables") {
 		t.Fatalf("显式 iptables 应只补装缺失的 ipset: %v", last)
+	}
+}
+
+func TestRelayIPSetInstallRechecksCommandsAndInstallsOnlyIPSet(t *testing.T) {
+	i, available, calls := sourceInstallerFixture(t, "apt-get")
+	if err := i.install(t.Context(), sourceIPSetOnly); !errors.Is(err, errSourceToolsMissing) || len(*calls) != 0 {
+		t.Fatalf("installation with missing iptables commands: %v, calls %v", err, *calls)
+	}
+	for _, name := range sourceIPTablesCommands {
+		available[name] = true
+	}
+	for range 2 {
+		if err := i.install(t.Context(), sourceIPSetOnly); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*calls) != 2 {
+		t.Fatalf("install calls = %v, want one APT update and one install", *calls)
+	}
+	lastCommand := strings.Join((*calls)[1], " ")
+	if !strings.HasSuffix(lastCommand, "--force-confold ipset") ||
+		strings.Contains(lastCommand, "iptables") || strings.Contains(lastCommand, "nftables") {
+		t.Fatalf("unexpected install command: %s", lastCommand)
 	}
 }
 

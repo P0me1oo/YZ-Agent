@@ -15,22 +15,30 @@ import (
 
 var errSourceToolsMissing = errors.New("来源限制需要 nft，或 iptables、ip6tables、对应 restore 命令与 ipset；缺少可用的防火墙工具")
 
-const sourceInstallTimeout = 120 * time.Second
+const (
+	sourceInstallTimeout = 120 * time.Second
+	sourceIPSetOnly      = "ipset"
+)
 
-var sourceIPTablesTools = []string{"iptables", "ip6tables", "iptables-restore", "ip6tables-restore", "ipset"}
+var sourceIPTablesCommands = [...]string{"iptables", "ip6tables", "iptables-restore", "ip6tables-restore"}
 
 type sourceToolProvisioner interface {
 	InstallSourceTools(context.Context, string) error
 }
 
-func sourceToolsAvailable(available func(string) bool, driver string) bool {
-	if driver == "nftables" {
+func sourceToolsAvailable(available func(string) bool, tools string) bool {
+	switch tools {
+	case "nftables":
 		return available("nft")
-	}
-	if driver != "iptables" {
+	case "iptables", sourceIPSetOnly:
+		return available("ipset") && sourceIPTablesCommandsAvailable(available)
+	default:
 		return false
 	}
-	for _, name := range sourceIPTablesTools {
+}
+
+func sourceIPTablesCommandsAvailable(available func(string) bool) bool {
+	for _, name := range sourceIPTablesCommands {
 		if !available(name) {
 			return false
 		}
@@ -80,7 +88,16 @@ func (b *systemBackend) planSourceTools(ctx context.Context, plans map[string]Pl
 		if automatic && b.sourceIPTablesAvailable() {
 			return nil, nil
 		}
-		return nil, errSourceToolsMissing
+		// 中转只补齐已有 iptables 后端缺失的 ipset，不安装或切换防火墙后端。
+		canCompleteIPTables := (automatic || driver == "iptables") &&
+			sourceIPTablesCommandsAvailable(b.commands.Available)
+		if !canCompleteIPTables {
+			return nil, errSourceToolsMissing
+		}
+		commands := b.commands
+		return func(ctx context.Context) error {
+			return provisionSourceTools(ctx, commands, sourceIPSetOnly, false)
+		}, nil
 	}
 	commands := b.commands
 	return func(ctx context.Context) error { return provisionSourceTools(ctx, commands, driver, automatic) }, nil
@@ -163,7 +180,7 @@ func runSourceInstallCommand(ctx context.Context, name string, args ...string) e
 	return err
 }
 
-func (i *sourceToolsInstaller) install(parent context.Context, driver string) error {
+func (i *sourceToolsInstaller) install(parent context.Context, tools string) error {
 	ctx, cancel := context.WithTimeout(parent, sourceInstallTimeout)
 	defer cancel()
 	select {
@@ -175,13 +192,19 @@ func (i *sourceToolsInstaller) install(parent context.Context, driver string) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if driver != "nftables" && driver != "iptables" {
-		return fmt.Errorf("不支持自动安装来源过滤后端 %q", driver)
+	switch tools {
+	case sourceIPSetOnly:
+		if !sourceIPTablesCommandsAvailable(i.available) {
+			return errSourceToolsMissing
+		}
+	case "nftables", "iptables":
+	default:
+		return fmt.Errorf("不支持自动安装来源过滤工具 %q", tools)
 	}
-	if sourceToolsAvailable(i.available, driver) {
+	if sourceToolsAvailable(i.available, tools) {
 		return nil
 	}
-	if failure, ok := i.failures[driver]; ok && i.now().Before(failure.retry) {
+	if failure, ok := i.failures[tools]; ok && i.now().Before(failure.retry) {
 		return fmt.Errorf("来源过滤工具安装失败，稍后重试: %w", failure.err)
 	}
 	if err := i.check(); err != nil {
@@ -195,16 +218,16 @@ func (i *sourceToolsInstaller) install(parent context.Context, driver string) er
 		}
 	}
 	if manager == "" {
-		return fmt.Errorf("未找到支持的包管理器，请手动安装 %s 所需工具", driver)
+		return fmt.Errorf("未找到支持的包管理器，请手动安装 %s 所需工具", tools)
 	}
 	packages := []string{"nftables"}
-	if driver == "iptables" {
-		packages = nil
-		for _, name := range sourceIPTablesTools[:4] {
-			if !i.available(name) {
-				packages = append(packages, "iptables")
-				break
-			}
+	switch tools {
+	case sourceIPSetOnly:
+		packages = []string{"ipset"}
+	case "iptables":
+		packages = []string{}
+		if !sourceIPTablesCommandsAvailable(i.available) {
+			packages = append(packages, "iptables")
 		}
 		if manager == "apk" && (!i.available("ip6tables") || !i.available("ip6tables-restore")) {
 			packages = append(packages, "ip6tables")
@@ -215,18 +238,18 @@ func (i *sourceToolsInstaller) install(parent context.Context, driver string) er
 	}
 	nlog.Core().Info("正在补装来源过滤工具", "manager", manager, "packages", strings.Join(packages, ","))
 	err := i.installPackages(ctx, manager, packages)
-	if err == nil && !sourceToolsAvailable(i.available, driver) {
-		err = fmt.Errorf("软件包安装完成，但 %s 来源过滤工具仍不完整", driver)
+	if err == nil && !sourceToolsAvailable(i.available, tools) {
+		err = fmt.Errorf("软件包安装完成，但 %s 来源过滤工具仍不完整", tools)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		i.failures[driver] = sourceInstallFailure{err: err, retry: i.now().Add(5 * time.Minute)}
+		i.failures[tools] = sourceInstallFailure{err: err, retry: i.now().Add(5 * time.Minute)}
 		return fmt.Errorf("自动安装来源过滤工具失败: %w", err)
 	}
-	delete(i.failures, driver)
-	nlog.Core().Info("来源过滤工具已就绪", "backend", driver)
+	delete(i.failures, tools)
+	nlog.Core().Info("来源过滤工具已就绪", "tools", tools)
 	return nil
 }
 

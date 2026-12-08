@@ -112,17 +112,18 @@ type RelayConfig struct {
 }
 
 type RelayChild struct {
-	TrafficBinding int
-	NodeID         int
-	Tag            string
-	RouteID        int
-	Protocol       string
-	Address        string
-	Port           int
-	Cipher         string
-	Password       string
-	VLESS          *RelayVLESSConfig
-	WireGuard      *RelayWireGuardConfig
+	TrafficBinding  int
+	NodeID          int
+	Tag             string
+	RouteID         int
+	Protocol        string
+	Address         string
+	ResolvedAddress string
+	Port            int
+	Cipher          string
+	Password        string
+	VLESS           *RelayVLESSConfig
+	WireGuard       *RelayWireGuardConfig
 }
 
 // LoadKey separates immutable placement counters from legacy logical node counters in the durable report queue.
