@@ -277,3 +277,59 @@ func TestHealthErrorsPreserveCauseWithoutCredentials(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestLegacyHealthRequestRetainsSnapshotAndChecksUpToSixteenRelays(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	children := make([]model.RelayChild, 10)
+	for i := range children {
+		children[i] = model.RelayChild{NodeID: 200 + i, Tag: "relay-" + string(rune('a'+i))}
+	}
+	s := newTestService(&fakeKernel{running: true})
+	s.lastUsers = []model.UserSpec{{ID: 1}}
+	s.lastConfig = &model.NodeSpec{
+		Protocol:    "vless",
+		ListenIP:    "127.0.0.1",
+		ServerPort:  listener.Addr().(*net.TCPAddr).Port,
+		Relay:       &model.RelayConfig{Mode: "entry", Children: children},
+		HealthCheck: &healthcheck.Config{Enabled: true, URL: "https://127.0.0.1/check", Interval: 60, Request: "d0e21e0b9748ca490eb00a48e661394b"},
+	}
+
+	s.updateOperations(t.Context())
+	initialRun := s.operations.run
+	deadline := time.After(2 * time.Second)
+	for s.operations.probe.Load() == nil || s.operations.probing.Load() {
+		select {
+		case <-deadline:
+			t.Fatal("健康检查未完成")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	// 再次刷新运维快照：旧版面板无 generation 但有 request 时，不能把已完成的健康结果清空。
+	s.updateOperations(t.Context())
+	snapshot := s.operations.snapshot.Load()
+	if snapshot == nil || snapshot.Health == nil {
+		t.Fatalf("带 request 的旧版面板健康结果被误清空：%+v", snapshot)
+	}
+	raw, err := json.Marshal(snapshot.Health)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"request"`) || strings.Contains(string(raw), `"run"`) {
+		t.Fatalf("旧版面板快照不应序列化额外字段：%s", raw)
+	}
+
+	// 手动立即检查只更新 request 时不应重置运行会话 run，但应替换旧结果。
+	s.lastConfig.HealthCheck.Request = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+	s.updateOperations(t.Context())
+	if s.operations.run != initialRun {
+		t.Fatalf("仅手动检查 request 变更不应轮换 run：%s -> %s", initialRun, s.operations.run)
+	}
+	if s.operations.snapshot.Load().Health != nil {
+		t.Fatal("新 request 尚未完成时不应沿用旧 request 的结果")
+	}
+}

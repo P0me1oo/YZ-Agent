@@ -31,11 +31,14 @@ func (s *Service) updateHealth(ctx context.Context) {
 	if s.runtimeError != nil {
 		runtime = "failed"
 	}
-	key := computeKernelConfigHash(cfg) + "|" + s.appliedState.TLSHash
+	runKey := computeKernelConfigHash(cfg) + "|" + s.appliedState.TLSHash
+	key := runKey
 	if c != nil {
-		key += "|" + c.Generation + "|" + c.URL + "|" + c.Request
+		runKey += "|" + c.Generation + "|" + c.URL
+		key = runKey + "|" + c.Request
 	}
-	changed := key != s.operations.probeConfig || runtime != s.operations.probeRuntime
+	runChanged := runKey != s.operations.probeRunKey || runtime != s.operations.probeRuntime
+	changed := runChanged || key != s.operations.probeConfig
 	if changed || c == nil || !c.Enabled {
 		if s.operations.probeCancel != nil {
 			s.operations.probeCancel()
@@ -43,11 +46,12 @@ func (s *Service) updateHealth(ctx context.Context) {
 		}
 		s.operations.probe.Store(nil)
 		s.operations.lastProbe = time.Time{}
-		if runtime != s.operations.probeRuntime || key != s.operations.probeConfig {
+		if runChanged && c != nil && c.Enabled {
 			var token [16]byte
 			rand.Read(token[:])
 			s.operations.run = fmt.Sprintf("%x", token)
 		}
+		s.operations.probeRunKey = runKey
 		s.operations.probeConfig = key
 		s.operations.probeRuntime = runtime
 	}
@@ -55,7 +59,7 @@ func (s *Service) updateHealth(ctx context.Context) {
 		return
 	}
 	// Retry reporting separately, without retaining unlimited old samples.
-	if result := s.operations.probe.Load(); result != nil && c.Generation != "" && (result.Generation != c.Generation || result.Request != c.Request || result.Run != s.operations.run) {
+	if result := s.operations.probe.Load(); result != nil && c.Generation != "" && (result.Generation != c.Generation || !result.MatchesRequest(c.Request) || result.Run != s.operations.run) {
 		s.operations.probe.Store(nil)
 	}
 	if result := s.operations.probe.Load(); result != nil && c.Generation != "" {
@@ -126,16 +130,31 @@ func (s *Service) updateHealth(ctx context.Context) {
 		}
 	}
 	routes := map[string]int{"": 0}
-	// Existing configurations have at most 4 children in a round. Rotate larger
-	// sets instead of starving high-numbered routes forever.
+	totalRoutes := 1
+	maxChildren, routeWorkers := 4, 2
+	if generation == "" {
+		maxChildren, routeWorkers = 16, 4
+	}
 	if cfg.Relay != nil && cfg.Relay.IsEntry() {
 		count := len(cfg.Relay.Children)
-		for i := 0; i < min(count, 4); i++ {
+		totalRoutes += count
+		targetLanding := parseHealthRequestLanding(request)
+		if targetLanding > 0 {
+			for _, child := range cfg.Relay.Children {
+				if child.NodeID == targetLanding {
+					routes[child.Tag] = child.NodeID
+					break
+				}
+			}
+		}
+		for i := 0; i < count && len(routes)-1 < min(count, maxChildren); i++ {
 			child := cfg.Relay.Children[(s.operations.probeNext+i)%count]
 			routes[child.Tag] = child.NodeID
 		}
-		if count > 0 {
-			s.operations.probeNext = (s.operations.probeNext + 4) % count
+		if count > maxChildren {
+			s.operations.probeNext = (s.operations.probeNext + maxChildren) % count
+		} else {
+			s.operations.probeNext = 0
 		}
 	}
 	run := s.operations.run
@@ -154,6 +173,7 @@ func (s *Service) updateHealth(ctx context.Context) {
 		defer cancel()
 		start := time.Now()
 		result := &healthcheck.Result{ID: fmt.Sprintf("%d", start.UnixNano()), Run: run, Generation: generation, Request: request, ConfigHash: configHash, Checked: start.Unix(), Status: "ok", Target: target, Source: "节点本机", Steps: []healthcheck.Step{}, Routes: []healthcheck.Route{}}
+		result.SetExpectedRequest(request)
 		if !running {
 			status := "failed"
 			result.Status = "failed"
@@ -210,7 +230,7 @@ func (s *Service) updateHealth(ctx context.Context) {
 					}
 				}
 				if err == nil {
-					result.Routes = healthcheck.CheckRoutes(job, routes, func(ctx context.Context, tag string) (int64, error) {
+					result.Routes = healthcheck.CheckRoutesWithLimit(job, routeWorkers, routes, func(ctx context.Context, tag string) (int64, error) {
 						if raw := clients[tag]; len(raw) > 0 {
 							dial, closeClient, err := healthClient(ctx, raw)
 							if err != nil {
@@ -263,12 +283,18 @@ func (s *Service) updateHealth(ctx context.Context) {
 						if len(route.Error) > 1900 {
 							route.Error = route.Error[:1900]
 						}
-						if route.Tag == "" {
+						if route.Tag == "" || generation == "" {
 							if route.Status == "failed" {
 								result.Status = "failed"
 							} else if route.Status == "incomplete" && result.Status == "ok" {
 								result.Status = "partial"
 							}
+						}
+					}
+					if generation == "" && totalRoutes > len(routes) {
+						result.Steps = append(result.Steps, healthcheck.Step{Name: "routes", Status: "not_supported", Error: fmt.Sprintf("本次检查 %d/%d 个出站", len(routes), totalRoutes)})
+						if result.Status == "ok" {
+							result.Status = "partial"
 						}
 					}
 				}
@@ -303,6 +329,18 @@ func (s *Service) updateHealth(ctx context.Context) {
 			s.operations.probe.Store(result)
 		}
 	}()
+}
+
+func parseHealthRequestLanding(request string) int {
+	_, suffix, ok := strings.Cut(request, ".")
+	if !ok || suffix == "" {
+		return 0
+	}
+	id, err := strconv.Atoi(suffix)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
 }
 
 func healthClient(ctx context.Context, raw map[string]any) (healthcheck.DialFunc, func(), error) {

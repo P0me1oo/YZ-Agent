@@ -13,6 +13,13 @@ func (e IncompleteError) Error() string { return e.Reason.Error() }
 
 // CheckRoutes 最多两路并发，整轮截止后把未完成项留为未知，不误报线路故障。
 func CheckRoutes(ctx context.Context, targets map[string]int, probe func(context.Context, string) (int64, error)) []Route {
+	return CheckRoutesWithLimit(ctx, 2, targets, probe)
+}
+
+func CheckRoutesWithLimit(ctx context.Context, limit int, targets map[string]int, probe func(context.Context, string) (int64, error)) []Route {
+	if limit < 1 {
+		limit = 1
+	}
 	tags := make([]string, 0, len(targets))
 	for tag := range targets {
 		tags = append(tags, tag)
@@ -26,7 +33,7 @@ func CheckRoutes(ctx context.Context, targets map[string]int, probe func(context
 	}
 	close(jobs)
 	var workers sync.WaitGroup
-	for range min(2, len(tags)) {
+	for range min(limit, len(tags)) {
 		workers.Go(func() {
 			for i := range jobs {
 				if ctx.Err() != nil {

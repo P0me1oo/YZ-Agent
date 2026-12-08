@@ -3,10 +3,15 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/P0me1oo/YZ-Agent/internal/model"
+	"github.com/P0me1oo/YZ-Agent/internal/nlog"
 	"github.com/P0me1oo/YZ-Agent/internal/panel"
 	"github.com/P0me1oo/YZ-Agent/internal/sourcepolicy"
 )
@@ -259,5 +264,56 @@ func TestPoolLandingFirewallFailureDoesNotRestartOrRelease(t *testing.T) {
 	fw.err = nil
 	if !s.applyFirewall(context.Background(), &config, nil) || s.firewallNotice.Load() != nil {
 		t.Fatal("recovery not reported")
+	}
+}
+
+func TestRelayFirewallPendingDeduplicatesWarningsAndAvoidsRepeatedPhrase(t *testing.T) {
+	scope := t.Name()
+	nlog.ConfigureLogPolicies([]string{scope})
+	nlog.RegisterLogScope(scope, scope, "", nil)
+	nlog.SetGlobalScope(scope)
+	nlog.ApplyLogPolicy(scope, false)
+	nlog.Init(io.Discard, slog.LevelInfo, false)
+	t.Cleanup(func() {
+		nlog.ConfigureLogPolicies(nil)
+		nlog.SetGlobalScope("")
+		nlog.Init(os.Stdout, slog.LevelInfo, false)
+	})
+	var warnings []string
+	stop := nlog.Subscribe(scope, func(event nlog.Event) {
+		if event.Level == "warn" {
+			warnings = append(warnings, event.Message)
+		}
+	})
+	t.Cleanup(stop)
+
+	k := &fakeKernel{running: true, protocols: []string{"shadowsocks"}}
+	s := newTestService(k)
+	fw := &lifecycleFirewall{kernel: k, err: errors.New("前置 131 的服务器绑定不可核对；保留原规则")}
+	s.SetFirewallController(fw)
+	cfg := landingConfig()
+	cfg.Relay.Firewall = &panel.RelayFirewallConfig{Version: 1, Status: "pending"}
+
+	s.applyFirewall(context.Background(), cfg, nil)
+	s.applyFirewall(context.Background(), cfg, nil)
+	if len(warnings) != 1 {
+		t.Fatalf("相同待定原因重复刷警告日志：count=%d logs=%v", len(warnings), warnings)
+	}
+	if strings.Count(warnings[0], "保留原") != 1 {
+		t.Fatalf("警告文案重复拼接保留原规则：%s", warnings[0])
+	}
+
+	fw.err = errors.New("nft 执行失败")
+	s.applyFirewall(context.Background(), cfg, nil)
+	if len(warnings) != 2 || !strings.Contains(warnings[1], "保留原规则并重试") {
+		t.Fatalf("不同失败原因应立即记录新警告：%v", warnings)
+	}
+
+	fw.err = nil
+	s.applyFirewall(context.Background(), cfg, nil)
+	fw.err = errors.New("nft 执行失败")
+	s.applyFirewall(context.Background(), cfg, nil)
+	if len(warnings) != 3 {
+		t.Fatalf("恢复后再次失败应重新记录警告：%v", warnings)
 	}
 }
