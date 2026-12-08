@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -153,12 +154,23 @@ func (x *Xray) Protocols() []string {
 // Start 构造候选实例后关闭旧监听，避免依赖特定平台的同端口复用行为。
 // 新实例启动失败直接返回错误，旧连接在独立实例中继续排空和结算。
 func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	return x.StartContext(context.Background(), nodeConfig, users, tls)
+}
+
+func (x *Xray) StartContext(ctx context.Context, nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	x.lifecycleMu.Lock()
 	defer x.lifecycleMu.Unlock()
-	return x.startLocked(nodeConfig, users, tls)
+	return x.startLockedContext(ctx, nodeConfig, users, tls)
 }
 
 func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	return x.startLockedContext(context.Background(), nodeConfig, users, tls)
+}
+
+func (x *Xray) startLockedContext(prepareCtx context.Context, nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	if err := prepareCtx.Err(); err != nil {
+		return err
+	}
 	if _, err := config.ResolveKernelLogLevel(x.cfg.LogLevel, nodeConfig.KernelLogLevel); err != nil {
 		return err
 	}
@@ -166,8 +178,23 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 		return err
 	}
 	if realityGuardEnabled(nodeConfig) {
+		// 防盗用入口选端口至监听启动之间需要互斥；先准备规则库，避免该锁跨过下载。
+		// 防盗用只增加本机回源规则，关闭它不改变地理数据依赖。
+		withoutGuard := *nodeConfig
+		withoutGuard.TLSSettings = maps.Clone(nodeConfig.TLSSettings)
+		withoutGuard.TLSSettings["anti_abuse"] = false
+		data, err := json.Marshal(buildConfig(x.cfg, &withoutGuard, users, tls))
+		if err != nil {
+			return err
+		}
+		if err := x.withAssetsContext(prepareCtx, data, func() error { return nil }); err != nil {
+			return err
+		}
 		realityStartMu.Lock()
 		defer realityStartMu.Unlock()
+		if err := prepareCtx.Err(); err != nil {
+			return err
+		}
 	}
 	// ── Phase 1: Build config (no shared state) ─────────────────────────
 	cfgMap, directGuards := buildConfigWithGuards(x.cfg, nodeConfig, users, tls)
@@ -222,7 +249,7 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	singService.MustRegister[ntp.TimeService](ctx, timesync.Default())
 	var inst *xrayCore.Instance
 	var ld *LimitDispatcher
-	err = x.withAssets(data, func() error {
+	err = x.withAssetsContext(prepareCtx, data, func() error {
 		pbConfig, err := serial.LoadJSONConfig(bytes.NewReader(data))
 		if err != nil {
 			return fmt.Errorf("parse xray config: %w", err)
@@ -317,8 +344,15 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 // instance restart for most transport/TLS settings, it triggers a full restart
 // if any kernel-affecting fields (hash mismatch) have changed.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	return x.ReloadContext(context.Background(), nodeConfig, users, tls)
+}
+
+func (x *Xray) ReloadContext(ctx context.Context, nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	x.lifecycleMu.Lock()
 	defer x.lifecycleMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
@@ -333,11 +367,11 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	}
 	x.mu.Unlock()
 
-	if applied, err := x.tryHotRoutesLocked(nodeConfig, users, tls); applied || err != nil {
+	if applied, err := x.tryHotRoutesLocked(ctx, nodeConfig, users, tls); applied || err != nil {
 		return err
 	}
 	x.logger().Info("xray: configuration changed, performing full restart")
-	return x.startLocked(nodeConfig, users, tls)
+	return x.startLockedContext(ctx, nodeConfig, users, tls)
 }
 
 // Stop gracefully shuts down the kernel, draining active connections first.
@@ -951,6 +985,13 @@ var xrayAssetDir string
 var realityStartMu sync.Mutex
 
 func (x *Xray) withAssets(data []byte, use func() error) error {
+	return x.withAssetsContext(context.Background(), data, use)
+}
+
+func (x *Xray) withAssetsContext(ctx context.Context, data []byte, use func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Scan the generated configuration so disabled rules do not trigger downloads.
 	needIP := bytes.Contains(data, []byte(`"geoip:`)) || bytes.Contains(data, []byte(`!geoip:`))
 	needSite := bytes.Contains(data, []byte(`"geosite:`))
@@ -971,15 +1012,18 @@ func (x *Xray) withAssets(data []byte, use func() error) error {
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = resolved
 	}
-	xrayAssetMu.Lock()
-	defer xrayAssetMu.Unlock()
-	if xrayAssetDir != "" && xrayAssetDir != dir {
-		return fmt.Errorf("同一进程的 Xray 节点必须共用地理数据目录，当前目录为 %q，配置目录为 %q", xrayAssetDir, dir)
-	}
 	if needIP || needSite {
-		if err := geodata.Ensure(dir, needIP, needSite, "xray"); err != nil {
+		if err := geodata.EnsureContext(ctx, dir, needIP, needSite); err != nil {
 			return fmt.Errorf("准备 Xray 地理数据库: %w", err)
 		}
+	}
+	xrayAssetMu.Lock()
+	defer xrayAssetMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if xrayAssetDir != "" && xrayAssetDir != dir {
+		return fmt.Errorf("同一进程的 Xray 节点必须共用地理数据目录，当前目录为 %q，配置目录为 %q", xrayAssetDir, dir)
 	}
 	if xrayAssetDir == "" {
 		// Xray 按文件名共用匹配器缓存，原生配置还能启动后台地理库重载。

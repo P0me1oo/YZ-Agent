@@ -117,18 +117,25 @@ func (s *SingBox) Protocols() []string {
 }
 
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	return s.StartContext(context.Background(), nodeConfig, users, tls)
+}
+
+func (s *SingBox) StartContext(ctx context.Context, nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.startLocked(nodeConfig, users, tls)
+	return s.startLocked(ctx, nodeConfig, users, tls)
 }
 
 // startLocked 先构造候选实例，释放旧实例资源后启动；失败直接返回错误。
 // 同端口监听、缓存数据库等资源不能由两个 Box 同时占用。
-func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+func (s *SingBox) startLocked(prepareCtx context.Context, nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	if err := prepareCtx.Err(); err != nil {
+		return err
+	}
 	if err := s.validateRelay(nodeConfig, users); err != nil {
 		return err
 	}
-	cfgMap, err := buildConfig(s.cfg, nodeConfig, users, tls)
+	cfgMap, err := buildConfigContext(prepareCtx, s.cfg, nodeConfig, users, tls)
 	if err != nil {
 		return err
 	}
@@ -259,8 +266,15 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 
 // Reload 对纯路由规则变化使用热更新，其他运行配置变化完整重建，失败直接返回错误。
 func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	return s.ReloadContext(context.Background(), nodeConfig, users, tls)
+}
+
+func (s *SingBox) ReloadContext(ctx context.Context, nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if s.box == nil {
 		return fmt.Errorf("not running")
@@ -269,7 +283,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return err
 	}
 
-	cfgMap, err := buildConfig(s.cfg, nodeConfig, users, tls)
+	cfgMap, err := buildConfigContext(ctx, s.cfg, nodeConfig, users, tls)
 	if err != nil {
 		return err
 	}
@@ -283,7 +297,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("parse options: %w", err)
 	}
 
-	previous, err := buildConfig(s.cfg, s.nodeConfig, s.users, s.tls)
+	previous, err := buildConfigContext(ctx, s.cfg, s.nodeConfig, s.users, s.tls)
 	if err != nil {
 		return err
 	}
@@ -291,7 +305,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	if !onlyRouteRulesChanged(previous, cfgMap) || !reflect.DeepEqual(s.nodeConfig.CustomOutbounds, nodeConfig.CustomOutbounds) ||
 		!reflect.DeepEqual(s.proxyProtocol, nodeConfig.ProxyProtocolSetting()) ||
 		!reflect.DeepEqual(s.proxyPrefixes, kernel.ProxyProtocolPrefixesForNode(nodeConfig)) {
-		return s.startLocked(nodeConfig, users, tls)
+		return s.startLocked(ctx, nodeConfig, users, tls)
 	}
 
 	router := service.FromContext[adapter.Router](s.ctx)

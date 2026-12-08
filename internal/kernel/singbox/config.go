@@ -1,6 +1,7 @@
 package singbox
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"maps"
@@ -21,6 +22,11 @@ import (
 type M = map[string]interface{}
 
 func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) (M, error) {
+	return buildConfigContext(context.Background(), kcfg, nc, users, tc)
+}
+
+func buildConfigContext(ctx context.Context, kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) (M, error) {
+	users = model.WithHealthProbeUsers(nc, users)
 	if err := kernel.ValidateSourcePolicy(nc); err != nil {
 		return nil, err
 	}
@@ -104,7 +110,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 
 	mergeCustomSingbox(cfg, kcfg)
 	applySourcePolicy(cfg, nc)
-	if err := prepareGeoRuleSets(cfg, kcfg.GeoDataDir); err != nil {
+	if err := prepareGeoRuleSetsContext(ctx, cfg, kcfg.GeoDataDir); err != nil {
 		return nil, err
 	}
 	prepareDNSAccounting(cfg)

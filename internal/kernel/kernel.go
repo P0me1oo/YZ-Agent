@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/P0me1oo/YZ-Agent/internal/devicegate"
+	"github.com/P0me1oo/YZ-Agent/internal/healthcheck"
 	"github.com/P0me1oo/YZ-Agent/internal/model"
 	"golang.org/x/time/rate"
 )
@@ -32,6 +33,31 @@ type TLSCert struct {
 // HasCert reports whether a valid cert+key pair is available.
 func (t TLSCert) HasCert() bool {
 	return len(t.CertPEM) > 0 && len(t.KeyPEM) > 0
+}
+
+// StartContext 和 ReloadContext 为支持的核心传递准备阶段的取消信号，保留旧核心接口。
+func StartContext(ctx context.Context, k Kernel, node *model.NodeSpec, users []model.UserSpec, tls TLSCert) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if lifecycle, ok := k.(interface {
+		StartContext(context.Context, *model.NodeSpec, []model.UserSpec, TLSCert) error
+	}); ok {
+		return lifecycle.StartContext(ctx, node, users, tls)
+	}
+	return k.Start(node, users, tls)
+}
+
+func ReloadContext(ctx context.Context, k Kernel, node *model.NodeSpec, users []model.UserSpec, tls TLSCert) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if lifecycle, ok := k.(interface {
+		ReloadContext(context.Context, *model.NodeSpec, []model.UserSpec, TLSCert) error
+	}); ok {
+		return lifecycle.ReloadContext(ctx, node, users, tls)
+	}
+	return k.Reload(node, users, tls)
 }
 
 // Kernel is the interface for proxy kernel backends (sing-box, xray, etc.).
@@ -178,6 +204,9 @@ func ComputeHash(nc *model.NodeSpec, users []model.UserSpec) string {
 	if nc != nil {
 		c := *nc
 		c.HealthCheck = nil
+		if nc.HealthCheck != nil && nc.HealthCheck.Enabled && nc.HealthCheck.Identity != nil {
+			c.HealthCheck = &healthcheck.Config{Enabled: true, Identity: nc.HealthCheck.Identity}
+		}
 		c.CertificateRenew = ""
 		kernelConfig = &c
 	}

@@ -1,6 +1,7 @@
 package singbox
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"strings"
@@ -11,6 +12,10 @@ import (
 
 // prepareGeoRuleSets 把面板分类引用替换成内联规则集，保留普通路由的条件和动作。
 func prepareGeoRuleSets(cfg M, dir string) error {
+	return prepareGeoRuleSetsContext(context.Background(), cfg, dir)
+}
+
+func prepareGeoRuleSetsContext(ctx context.Context, cfg M, dir string) error {
 	route, ok := cfg["route"].(M)
 	if !ok {
 		return nil
@@ -34,7 +39,7 @@ func prepareGeoRuleSets(cfg M, dir string) error {
 	if dir == "" {
 		dir = platform.NewEnvFlag(platform.AssetLocation).GetValue(platform.GetExecutableDir)
 	}
-	data, err := geodata.LoadRules(dir, references)
+	data, err := geodata.LoadRulesContext(ctx, dir, references)
 	if err != nil {
 		return fmt.Errorf("prepare sing-box route classifications: %w", err)
 	}

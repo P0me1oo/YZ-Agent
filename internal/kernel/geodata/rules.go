@@ -1,6 +1,7 @@
 package geodata
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"os"
@@ -15,12 +16,16 @@ import (
 // LoadRules 将 Xray 的分类数据转成通用匹配字段，供 sing-box 内联规则集使用。
 // 两种核心读取相同的 dat 文件，不另外下载一份可能覆盖范围不同的分类库。
 func LoadRules(dir string, references []string) (map[string]map[string]any, error) {
+	return LoadRulesContext(context.Background(), dir, references)
+}
+
+func LoadRulesContext(ctx context.Context, dir string, references []string) (map[string]map[string]any, error) {
 	needIP, needSite := false, false
 	for _, ref := range references {
 		needIP = needIP || strings.HasPrefix(ref, "geoip:")
 		needSite = needSite || strings.HasPrefix(ref, "geosite:")
 	}
-	if err := Ensure(dir, needIP, needSite, "xray"); err != nil {
+	if err := EnsureContext(ctx, dir, needIP, needSite); err != nil {
 		return nil, fmt.Errorf("prepare shared route data: %w", err)
 	}
 	sites := make(map[string]*xgeo.GeoSite)

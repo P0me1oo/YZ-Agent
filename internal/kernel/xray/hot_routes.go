@@ -2,6 +2,7 @@ package xray
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -14,7 +15,7 @@ import (
 )
 
 // tryHotRoutesLocked 只替换现有出站之间的路由规则；监听、TLS、出站及路由静态字段变化仍重建实例。
-func (x *Xray) tryHotRoutesLocked(next *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) (bool, error) {
+func (x *Xray) tryHotRoutesLocked(ctx context.Context, next *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) (bool, error) {
 	x.mu.Lock()
 	previous := x.nodeConfig
 	oldUsers := append([]model.UserSpec(nil), x.users...)
@@ -48,7 +49,7 @@ func (x *Xray) tryHotRoutesLocked(next *model.NodeSpec, users []model.UserSpec, 
 		return false, nil
 	}
 	applied := false
-	err = x.withAssets(data, func() error {
+	err = x.withAssetsContext(ctx, data, func() error {
 		config, err := serial.LoadJSONConfig(bytes.NewReader(data))
 		if err != nil {
 			return fmt.Errorf("validate routes: %w", err)
