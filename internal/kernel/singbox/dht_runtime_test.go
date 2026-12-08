@@ -95,7 +95,7 @@ func TestDHTRuntimeSessionConditionsAndLogs(t *testing.T) {
 
 func TestDHTRuntimeUnboundAndRuleOrder(t *testing.T) {
 	for _, kind := range []string{"singbox", "xray"} {
-		for _, mode := range []string{"unbound", "tcp-only", "other-address", "allow-first"} {
+		for _, mode := range []string{"unbound", "tcp-only", "other-address", "panel-direct-before-block"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
 				node := runtimeNode(t, "vless")
 				if mode != "unbound" {
@@ -105,7 +105,8 @@ func TestDHTRuntimeUnboundAndRuleOrder(t *testing.T) {
 					}
 					node.Routes = []model.RouteRule{{ID: 910, Action: "block", Protocols: []string{"bittorrent"}, Networks: []string{network}}}
 				}
-				if mode == "allow-first" {
+				if mode == "panel-direct-before-block" {
+					// 面板禁令统一先于非拦截规则，原列表顺序不能绕过禁令。
 					node.Routes = append([]model.RouteRule{{ID: 909, Action: "direct", Match: []string{"198.51.100.10/32"}}}, node.Routes...)
 				}
 				if mode == "other-address" {
@@ -118,11 +119,25 @@ func TestDHTRuntimeUnboundAndRuleOrder(t *testing.T) {
 				client := routeTestClient(t, node, user)
 				destination := singM.ParseSocksaddr("198.51.100.10:6881")
 				conn := dhtSession(t, client, destination)
+				blocked := mode == "panel-direct-before-block"
+				dhtExchange(t, conn, destination, []byte(runtimePayload), "direct", false)
 				for _, message := range dhtMessages() {
-					dhtExchange(t, conn, destination, message, "direct", false)
+					dhtExchange(t, conn, destination, message, "direct", blocked)
+					dhtExchange(t, conn, destination, []byte(runtimePayload), "direct", false)
 				}
-				if batch, _ := log.Next(); batch != nil {
-					t.Fatalf("未命中 BT 拦截规则却记录拦截: %+v", batch)
+				if blocked {
+					records := accessRecords(t, log, 1)
+					if len(records) != 1 {
+						t.Fatalf("同会话 DHT 拦截重复记录: %+v", records)
+					}
+					record := records[0]
+					if record.NodeID != 31 || record.UserID != user.ID || record.RuleID != 910 ||
+						record.Destination != destination.Addr.String() || record.Port != destination.Port || record.Network != "udp" {
+						t.Fatalf("面板禁令优先级或拦截归属错误: %+v", record)
+					}
+				}
+				if batch, err := log.Next(); err != nil || batch != nil {
+					t.Fatalf("未命中或重复的 BT 拦截日志: batch=%+v error=%v", batch, err)
 				}
 			})
 		}
@@ -252,30 +267,43 @@ func TestDHTRuntimeRelay(t *testing.T) {
 					user := runtimeUser(t, 2301)
 					relayStartCore(t, entryKind, entry, []model.UserSpec{user}, kernel.TLSCert{}, relayMarkerEcho(t, "direct"), nil, entryLog)
 					destination := singM.ParseSocksaddr("198.51.100.10:6881")
-					routed := user
-					routed.UUID = relayCredential(user, 12)
-					client := routeTestClient(t, entry, routed)
-					conn := dhtSession(t, client, destination)
-					dhtExchange(t, conn, destination, []byte(runtimePayload), "landing", false)
-					blocked := blockedAt == "landing"
-					dhtExchange(t, conn, destination, dhtPing(), "landing", blocked)
-					dhtExchange(t, conn, destination, []byte(runtimePayload), "landing", false)
-					if blocked {
-						records := accessRecords(t, landingLog, 1)
-						if len(records) != 1 || records[0].RuleID != 921 || records[0].UserID != 0 {
-							t.Fatalf("落地身份或规则错误: %+v", records)
-						}
-					} else {
-						// 入口路由只约束入口自身出网，不能覆盖用户所选落地。
-						direct := user
-						direct.UUID = relayCredential(user, 11)
-						directConn := dhtSession(t, routeTestClient(t, entry, direct), destination)
-						dhtExchange(t, directConn, destination, []byte(runtimePayload), "direct", false)
-						dhtExchange(t, directConn, destination, dhtPing(), "direct", true)
-						records := accessRecords(t, entryLog, 1)
-						if len(records) != 1 || records[0].RuleID != 920 || records[0].UserID != user.ID {
-							t.Fatalf("入口身份或规则错误: %+v", records)
-						}
+					// 入口拦截先于中转选路，覆盖直出和中转；落地规则只约束落地。
+					for _, path := range []struct {
+						name, marker string
+						route        int
+						blocked      bool
+					}{
+						{name: "relay", marker: "landing", route: 12, blocked: true},
+						{name: "direct", marker: "direct", route: 11, blocked: blockedAt == "entry"},
+					} {
+						t.Run(path.name, func(t *testing.T) {
+							routed := user
+							routed.UUID = relayCredential(user, path.route)
+							conn := dhtSession(t, routeTestClient(t, entry, routed), destination)
+							dhtExchange(t, conn, destination, []byte(runtimePayload), path.marker, false)
+							dhtExchange(t, conn, destination, dhtPing(), path.marker, path.blocked)
+							dhtExchange(t, conn, destination, []byte(runtimePayload), path.marker, false)
+							if path.blocked {
+								recorder, nodeID, userID, ruleID := landingLog, 7, 0, 921
+								if blockedAt == "entry" {
+									recorder, nodeID, userID, ruleID = entryLog, 3, user.ID, 920
+								}
+								records := accessRecords(t, recorder, 1)
+								if len(records) != 1 {
+									t.Fatalf("同一 DHT 报文重复记录: %+v", records)
+								}
+								record := records[0]
+								if record.NodeID != nodeID || record.UserID != userID || record.RuleID != ruleID ||
+									record.Destination != destination.Addr.String() || record.Port != destination.Port || record.Network != "udp" {
+									t.Fatalf("DHT 拦截归属或目标错误: %+v", record)
+								}
+							}
+							for _, recorder := range []*accesslog.Recorder{entryLog, landingLog} {
+								if batch, err := recorder.Next(); err != nil || batch != nil {
+									t.Fatalf("错误归属、重复或未拦截报文的日志: batch=%+v error=%v", batch, err)
+								}
+							}
+						})
 					}
 				})
 			}
